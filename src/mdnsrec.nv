@@ -1,7 +1,5 @@
 // mdnsrec.nv — dns-codec-nv's records, read the way mDNS means them.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // `[]` THROUGHOUT.
 //
 // THE CLASS FIELD IS NOT A CLASS.  RFC 6762 § 10.2 takes the top bit of
@@ -27,6 +25,132 @@
 // zero TTL as "cache for zero seconds" and then re-queried is doing
 // the right thing for the wrong reason.
 
+use dns_codec
+use mdnstime
+
+// The type a record's rdata carries, which IS the record's type: a
+// `DnsRecord` keeps the type as the variant of `data` rather than as a
+// field of its own.
+@tier(app)
+fn rdata_type_of(data: DnsRdata) -> DnsType
+    match data
+        RdataA(_)             => DnsTypeA
+        RdataAaaa(_)          => DnsTypeAaaa
+        RdataCname(_)         => DnsTypeCname
+        RdataNs(_)            => DnsTypeNs
+        RdataPtr(_)           => DnsTypePtr
+        RdataMx(_)            => DnsTypeMx
+        RdataTxt(_)           => DnsTypeTxt
+        RdataSrv(_)           => DnsTypeSrv
+        RdataSoa(_)           => DnsTypeSoa
+        RdataOpt(_)           => DnsTypeOpt
+        RdataUnknown(code, _) => DnsTypeOther(code)
+
+// Whether two records carry the same type.
+@tier(app)
+fn same_type(a: DnsRecord, b: DnsRecord) -> Bool
+    dns_codec.type_code(rdata_type_of(a.data)) == dns_codec.type_code(rdata_type_of(b.data))
+
+// A name as its canonical wire bytes: uncompressed, and lowercased.
+//
+// THE LOWERCASE IS THE POINT.  § 8.2's tiebreak is over wire bytes,
+// and a name is case-insensitive in this protocol, so two records that
+// differ only in the case of a name compare EQUAL here and must.  A
+// comparison of the decoded names would be right too; a comparison of
+// the text form is the one that is wrong.
+@tier(app)
+fn canonical_name(name: DnsName) -> [u8]
+    let lowered = str.lower(dns_codec.name_text(name))
+    match dns_codec.name_from_text(lowered)
+        Ok(lowered_name) => dns_codec.encode_name_uncompressed(lowered_name)
+        // cov: skip — every name dns-codec-nv can build renders to text it parses back
+        Err(_)           => dns_codec.encode_name_uncompressed(name)
+
+// Two bytes, big-endian.
+@tier(app)
+fn with_u16(var out: [u8], v: Int) -> [u8]
+    out = list.push(out, ((v >> 8) & 255) as u8)
+    out = list.push(out, (v & 255) as u8)
+    out
+
+// Four bytes, big-endian.
+@tier(app)
+fn with_u32(var out: [u8], v: Int) -> [u8]
+    out = with_u16(var out, v >> 16)
+    out = with_u16(var out, v)
+    out
+
+// An MX record's canonical rdata: the preference, then the exchange.
+@tier(app)
+fn mx_bytes(v: DnsMx) -> [u8]
+    let head = with_u16([], v.preference)
+    list.concat(head, canonical_name(v.exchange))
+
+// An SRV record's: priority, weight and port, then the target.
+@tier(app)
+fn srv_bytes(v: DnsSrv) -> [u8]
+    let head = with_u16(with_u16(with_u16([], v.priority), v.weight), v.port)
+    list.concat(head, canonical_name(v.target))
+
+// A TXT record's: each character-string with its length byte.
+@tier(app)
+fn txt_bytes(strings: [[u8]]) -> [u8]
+    var out: [u8] = []
+    for text in strings
+        out = list.push(out, list.len(text) as u8)
+        out = list.concat(out, text)
+    out
+
+// A SOA record's: the two names, then the five thirty-two-bit numbers.
+@tier(app)
+fn soa_bytes(v: DnsSoa) -> [u8]
+    var names = list.concat(canonical_name(v.primary), canonical_name(v.mailbox))
+    let head = with_u32(with_u32(with_u32(with_u32(with_u32(var names, v.serial), v.refresh), v.retry), v.expire),
+        v.minimum)
+    head
+
+// An EDNS0 option's: its code, its length and its bytes.
+@tier(app)
+fn opt_bytes(options: [DnsOption]) -> [u8]
+    var out: [u8] = []
+    for opt in options
+        out = with_u16(var out, opt.code)
+        out = with_u16(var out, list.len(opt.data))
+        out = list.concat(out, opt.data)
+    out
+
+// The flags an mDNS query carries: QR clear, everything else zero.
+@tier(app)
+fn query_flags() -> DnsFlags
+    DnsFlags { response: false, opcode: DnsStandardQuery, authoritative: false, truncated: false,
+               recursion_desired: false, recursion_available: false, z: false,
+               authentic_data: false, checking_disabled: false, rcode: DnsNoError }
+
+// The flags an mDNS response carries: QR and AA set, ID zero.
+@tier(app)
+fn response_flags() -> DnsFlags
+    DnsFlags { response: true, opcode: DnsStandardQuery, authoritative: true, truncated: false,
+               recursion_desired: false, recursion_available: false, z: false,
+               authentic_data: false, checking_disabled: false, rcode: DnsNoError }
+
+// Every question is a type ANY question, which is what a probe asks.
+@tier(app)
+fn all_any(questions: [DnsQuestion]) -> Bool
+    var ok = true
+    for q in questions
+        if dns_codec.type_code(q.question_type) != 255
+            ok = false
+    ok
+
+// Every record is under `name`.
+@tier(app)
+fn all_under(records: [DnsRecord], name: DnsName) -> Bool
+    var ok = true
+    for r in records
+        if not dns_codec.name_eq(r.name, name)
+            ok = false
+    ok
+
 // The class of an answer, with the cache-flush bit removed.
 //
 // ```novo
@@ -35,36 +159,47 @@
 // fn plain(r: DnsRecord) -> DnsClass
 //     mdnsrec.class_of(r)
 // ```
-pub fn class_of(r: DnsRecord) -> DnsClass []
-    todo("mdns-nv.mdnsrec.class_of")
+pub @tier(app)
+fn class_of(r: DnsRecord) -> DnsClass []
+    dns_codec.class_of_code(mdnstime.class_bits(dns_codec.class_code(r.record_class)))
 
 // Whether an answer says to flush the cache for its name and type.
 //
 // A responder that has just claimed a name sets this on its
 // announcements, so every cache on the link replaces whatever it had
 // rather than holding both.
-pub fn cache_flush_of(r: DnsRecord) -> Bool []
-    todo("mdns-nv.mdnsrec.cache_flush_of")
+pub @tier(app)
+fn cache_flush_of(r: DnsRecord) -> Bool []
+    mdnstime.has_class_bit(dns_codec.class_code(r.record_class))
 
 // The same record with the cache-flush bit set.
-pub fn with_cache_flush(r: DnsRecord) -> DnsRecord []
-    todo("mdns-nv.mdnsrec.with_cache_flush")
+pub @tier(app)
+fn with_cache_flush(r: DnsRecord) -> DnsRecord []
+    DnsRecord { name: r.name,
+                record_class: dns_codec.class_of_code(
+                    mdnstime.with_class_bit(dns_codec.class_code(r.record_class))),
+                ttl: r.ttl, data: r.data }
 
 // The class of a question, with the unicast-response bit removed.
-pub fn qclass_of(q: DnsQuestion) -> DnsClass []
-    todo("mdns-nv.mdnsrec.qclass_of")
+pub @tier(app)
+fn qclass_of(q: DnsQuestion) -> DnsClass []
+    dns_codec.class_of_code(mdnstime.class_bits(dns_codec.class_code(q.question_class)))
 
 // Whether a question asks to be answered by unicast.
 //
 // The QU bit.  A responder honours it for the first response after it
 // starts up and for a legacy query from a port that is not 5353, and
 // otherwise answers by multicast so the rest of the link hears.
-pub fn unicast_wanted(q: DnsQuestion) -> Bool []
-    todo("mdns-nv.mdnsrec.unicast_wanted")
+pub @tier(app)
+fn unicast_wanted(q: DnsQuestion) -> Bool []
+    mdnstime.has_class_bit(dns_codec.class_code(q.question_class))
 
 // The same question with the unicast-response bit set.
-pub fn with_unicast_wanted(q: DnsQuestion) -> DnsQuestion []
-    todo("mdns-nv.mdnsrec.with_unicast_wanted")
+pub @tier(app)
+fn with_unicast_wanted(q: DnsQuestion) -> DnsQuestion []
+    DnsQuestion { name: q.name, question_type: q.question_type,
+                  question_class: dns_codec.class_of_code(
+                      mdnstime.with_class_bit(dns_codec.class_code(q.question_class))) }
 
 // Whether a record is a goodbye: a TTL of zero.
 //
@@ -74,16 +209,20 @@ pub fn with_unicast_wanted(q: DnsQuestion) -> DnsQuestion []
 // fn leaving(r: DnsRecord) -> Bool
 //     mdnsrec.is_goodbye(r)
 // ```
-pub fn is_goodbye(r: DnsRecord) -> Bool []
-    todo("mdns-nv.mdnsrec.is_goodbye")
+pub @tier(app)
+fn is_goodbye(r: DnsRecord) -> Bool []
+    // Zero and not "absent": the record is the same record, and the
+    // lifetime is what says it is going away.
+    r.ttl == 0
 
 // The same record as a goodbye.
 //
 // What a responder multicasts on the way out, twice, a second apart.
 // A responder that just stopped leaves a printer in every list on the
 // link for seventy-five minutes.
-pub fn as_goodbye(r: DnsRecord) -> DnsRecord []
-    todo("mdns-nv.mdnsrec.as_goodbye")
+pub @tier(app)
+fn as_goodbye(r: DnsRecord) -> DnsRecord []
+    DnsRecord { name: r.name, record_class: r.record_class, ttl: 0, data: r.data }
 
 // Whether a legacy query is one: a source port that is not 5353.
 //
@@ -92,14 +231,25 @@ pub fn as_goodbye(r: DnsRecord) -> DnsRecord []
 // question echoed back, with the cache-flush bit cleared and with the
 // TTL capped at ten seconds — because the thing that asked has no way
 // to be told the answer changed.
-pub fn is_legacy_query(source_port: Int) -> Bool []
-    todo("mdns-nv.mdnsrec.is_legacy_query")
+pub @tier(app)
+fn is_legacy_query(source_port: Int) -> Bool []
+    source_port != mdnstime.MDNS_PORT
 
 // A record prepared for a legacy querier.
 //
 // The cache-flush bit cleared and the TTL capped at ten seconds.
-pub fn for_legacy(r: DnsRecord) -> DnsRecord []
-    todo("mdns-nv.mdnsrec.for_legacy")
+pub @tier(app)
+fn for_legacy(r: DnsRecord) -> DnsRecord []
+    // The cache-flush bit is cleared — a legacy querier has no cache
+    // to flush — and the TTL is capped at ten seconds, because the
+    // thing that asked has no way to be told the answer changed.
+    var ttl = r.ttl
+    if ttl > 10
+        ttl = 10
+    DnsRecord { name: r.name,
+                record_class: dns_codec.class_of_code(
+                    mdnstime.class_bits(dns_codec.class_code(r.record_class))),
+                ttl: ttl, data: r.data }
 
 // A message with the header an mDNS query carries.
 //
@@ -108,21 +258,44 @@ pub fn for_legacy(r: DnsRecord) -> DnsRecord []
 // zero: a query carries its known answers in the answer section.  A
 // responder that refused a query with answers in it refuses every
 // well-behaved querier on the link.
-pub fn query_message(questions: [DnsQuestion], known: [DnsRecord]) -> DnsMessage []
-    todo("mdns-nv.mdnsrec.query_message")
+pub @tier(app)
+fn query_message(questions: [DnsQuestion], known: [DnsRecord]) -> DnsMessage []
+    DnsMessage { header: DnsHeader { id: 0, flags: query_flags(),
+                                  question_count: list.len(questions),
+                                  answer_count: list.len(known),
+                                  authority_count: 0, additional_count: 0 },
+                 questions: questions, answers: known,
+                 authorities: [], additionals: [] }
 
 // A message with the header an mDNS response carries.
 //
 // QR set, AA set, ID zero, and NO QUESTIONS: a multicast response
 // echoes nothing, because the question was heard by everybody.  The
 // exception is a legacy query, and `legacy_response` is that one.
-pub fn response_message(answers: [DnsRecord], additionals: [DnsRecord]) -> DnsMessage []
-    todo("mdns-nv.mdnsrec.response_message")
+pub @tier(app)
+fn response_message(answers: [DnsRecord], additionals: [DnsRecord]) -> DnsMessage []
+    DnsMessage { header: DnsHeader { id: 0, flags: response_flags(),
+                                  question_count: 0,
+                                  answer_count: list.len(answers),
+                                  authority_count: 0,
+                                  additional_count: list.len(additionals) },
+                 questions: [], answers: answers,
+                 authorities: [], additionals: additionals }
 
 // A response to a legacy querier, with the question echoed and the ID
 // copied.
-pub fn legacy_response(query: DnsMessage, answers: [DnsRecord]) -> DnsMessage []
-    todo("mdns-nv.mdnsrec.legacy_response")
+pub @tier(app)
+fn legacy_response(query: DnsMessage, answers: [DnsRecord]) -> DnsMessage []
+    // The question is echoed and the ID copied, which are the two
+    // things a multicast response does NOT do: the querier that asked
+    // this one never heard the question, because it asked by unicast.
+    let capped: [DnsRecord] = answers |> list.map(r => for_legacy(r))
+    DnsMessage { header: DnsHeader { id: query.header.id, flags: response_flags(),
+                                  question_count: list.len(query.questions),
+                                  answer_count: list.len(capped),
+                                  authority_count: 0, additional_count: 0 },
+                 questions: query.questions, answers: capped,
+                 authorities: [], additionals: [] }
 
 // A probe message: the question, with the records being claimed in the
 // AUTHORITY section.
@@ -131,16 +304,35 @@ pub fn legacy_response(query: DnsMessage, answers: [DnsRecord]) -> DnsMessage []
 // probing for the same name at the same time both see the other's
 // proposed records and compare them, which is how the tie is broken
 // without a round trip — `mdnsclaim.wins_tiebreak` is that comparison.
-pub fn probe_message(name: DnsName, proposed: [DnsRecord]) -> DnsMessage []
-    todo("mdns-nv.mdnsrec.probe_message")
+pub @tier(app)
+fn probe_message(name: DnsName, proposed: [DnsRecord]) -> DnsMessage []
+    let q = DnsQuestion { name: name, question_type: DnsTypeAny,
+                          question_class: DnsClassInternet }
+    DnsMessage { header: DnsHeader { id: 0, flags: query_flags(),
+                                  question_count: 1, answer_count: 0,
+                                  authority_count: list.len(proposed),
+                                  additional_count: 0 },
+                 questions: [q], answers: [],
+                 authorities: proposed, additionals: [] }
 
 // Whether a message is a probe.
-pub fn is_probe(m: DnsMessage) -> Bool []
-    todo("mdns-nv.mdnsrec.is_probe")
+pub @tier(app)
+fn is_probe(m: DnsMessage) -> Bool []
+    if m.header.flags.response
+        return false
+    if list.len(m.questions) == 0 or list.len(m.authorities) == 0
+        return false
+    if not all_any(m.questions)
+        return false
+    match list.first(m.questions)
+        // cov: skip — the question count above refuses an empty list before this
+        None    => false
+        Some(q) => all_under(m.authorities, q.name)
 
 // Whether a message is a response.
-pub fn is_response(m: DnsMessage) -> Bool []
-    todo("mdns-nv.mdnsrec.is_response")
+pub @tier(app)
+fn is_response(m: DnsMessage) -> Bool []
+    m.header.flags.response
 
 // Whether the truncated bit is set.
 //
@@ -148,20 +340,30 @@ pub fn is_response(m: DnsMessage) -> Bool []
 // means "more known answers follow in another packet within 500
 // milliseconds", and a responder that answered before they arrived has
 // sent an answer the querier already had.
-pub fn has_more_known_answers(m: DnsMessage) -> Bool []
-    todo("mdns-nv.mdnsrec.has_more_known_answers")
+pub @tier(app)
+fn has_more_known_answers(m: DnsMessage) -> Bool []
+    // § 7.2: in mDNS the truncated bit means "more known answers
+    // follow", and there is no TCP to fall back to.
+    m.header.flags.truncated
 
 // Whether two records are the same record for cache purposes.
 //
 // Name, type and class — not TTL and not the rdata.  A record that
 // matches on those three REPLACES the cached one, which is why a
 // responder changing its port does not leave two SRV records behind.
-pub fn same_key(a: DnsRecord, b: DnsRecord) -> Bool []
-    todo("mdns-nv.mdnsrec.same_key")
+pub @tier(app)
+fn same_key(a: DnsRecord, b: DnsRecord) -> Bool []
+    if not dns_codec.name_eq(a.name, b.name)
+        false
+    elif not same_type(a, b)
+        false
+    else
+        mdnstime.class_bits(dns_codec.class_code(a.record_class)) == mdnstime.class_bits(dns_codec.class_code(b.record_class))
 
 // Whether two records are identical, rdata included.
-pub fn same_record(a: DnsRecord, b: DnsRecord) -> Bool []
-    todo("mdns-nv.mdnsrec.same_record")
+pub @tier(app)
+fn same_record(a: DnsRecord, b: DnsRecord) -> Bool []
+    same_key(a, b) and a.ttl == b.ttl and canonical_rdata(a) == canonical_rdata(b)
 
 // The rdata of a record as its canonical wire bytes, for comparison.
 //
@@ -169,9 +371,32 @@ pub fn same_record(a: DnsRecord, b: DnsRecord) -> Bool []
 // comparison is lexicographic over uncompressed wire bytes, and a
 // caller that compared the decoded values instead gets a different
 // answer for two names that differ only in case.
-pub fn canonical_rdata(r: DnsRecord) -> [u8] []
-    todo("mdns-nv.mdnsrec.canonical_rdata")
+pub @tier(app)
+fn canonical_rdata(r: DnsRecord) -> [u8] []
+    match r.data
+        RdataA(octets)         => octets[:]
+        RdataAaaa(octets)      => octets[:]
+        RdataCname(target)     => canonical_name(target)
+        RdataNs(target)        => canonical_name(target)
+        RdataPtr(target)       => canonical_name(target)
+        RdataMx(value)         => mx_bytes(value)
+        RdataTxt(strings)      => txt_bytes(strings)
+        RdataSrv(value)        => srv_bytes(value)
+        RdataSoa(value)        => soa_bytes(value)
+        RdataOpt(options)      => opt_bytes(options)
+        RdataUnknown(_, bytes) => bytes[:]
+
+// The type a record carries, as the enum rather than as a number.
+//
+// The number is `dns_codec.type_code`'s and the enum is what this
+// package keeps: § 8.2's tiebreak compares class, then type, then
+// rdata, and a caller doing that comparison needs the type's WIRE
+// NUMBER, which only this — the variant of `data` — can reach.
+pub @tier(app)
+fn type_of(r: DnsRecord) -> DnsType []
+    rdata_type_of(r.data)
 
 // A record's default lifetime, from its type.
-pub fn default_ttl(r: DnsRecord) -> Int []
-    todo("mdns-nv.mdnsrec.default_ttl")
+pub @tier(app)
+fn default_ttl(r: DnsRecord) -> Int []
+    mdnstime.default_ttl_for(dns_codec.type_code(rdata_type_of(r.data)))

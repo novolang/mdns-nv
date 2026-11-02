@@ -12,12 +12,6 @@ messages themselves are
 [dns-codec-nv](https://novo-lang.org/packages/dns-codec-nv)'s, and this
 package depends on it.
 
-**Status: NOT IMPLEMENTED — interface only.** Every function is declared
-with its full signature, but every body is a `todo()` that panics when
-called. The package is published so its design can be reviewed and
-depended on before it is implemented. Version 0.1.0 will be the first
-working release.
-
 ## What multicast DNS is
 
 Ordinary DNS sends a question to a server and gets an answer back.
@@ -120,10 +114,7 @@ fn main() [io]
                 MdnsClaimFailed(f)      => println("gave up: ${f.message()}")
 ```
 
-Build and test with `novo pkg build` and `novo test`. Today `novo test`
-fails on purpose: every test reaches a
-`not implemented: mdns-nv.<module>.<fn>` panic. The tests are the
-specification the implementation will have to satisfy.
+Build and test with `novo pkg build` and `novo test`.
 
 ## What the package contains
 
@@ -261,7 +252,7 @@ the duplicate window, the two record lifetimes, the half-life rule, the
 four refreshes, the query backoff and its ceiling — and then parks.
 
 ```bash
-novo build --target=nrf52-qemu src/probe.nv
+novo build --target=nrf52-qemu tests/embedded_probe.nv
 ```
 
 The other seven modules are outside the claim. Six of them name
@@ -272,31 +263,30 @@ once and drives `mdnstime` for the schedule.
 
 ## What is not included
 
-- **Multicast group membership, which this package cannot work
-  without.** `std.net`'s datagram surface is `udp_socket`,
-  `udp_bind(port)`, `udp_send_to` and `udp_recv_from`, with no
-  socket-option call of any kind. That leaves four things unavailable:
-  joining 224.0.0.251, without which the socket receives nothing at all;
-  an outgoing IP TTL of 255, without which receivers that check section
-  11 drop the packets; address reuse on port 5353, without which a
-  second program on the machine cannot start; and a bind to one
-  interface's address rather than to all of them. `mdnssock.join_group`
-  answers `MdnsFaultNoMulticastMembership` today, and
-  `tests/mdnsbrowse_tests.nv` asserts that rather than describing it.
-  The signatures here are written against the interface a working
-  standard library would provide.
-- **A datagram surface that answers bytes.** `udp_recv_from` answers a
-  NUL-terminated string, so a datagram is cut at its first zero byte. A
-  DNS header is mostly zeroes and every name ends in a zero-length
-  label, so no mDNS packet survives that call.
+- **A call that lists an interface's addresses.** The four socket
+  options mDNS needs are in `std.net` as of `>= 0.20.2` —
+  `udp_join_group`, `udp_set_multicast_ttl`, `udp_set_reuseport` and
+  `udp_bind_on` — so the group is joined, the outgoing TTL is 255,
+  address reuse is set and the bind is to one interface.
+  `mdnssock.interface_addresses` is the row that is still absent: a
+  responder has to be told which address to bind to and to advertise,
+  and a function that shelled out to `ip -4 addr` would need `[io]` and
+  a child process. It answers `MdnsFaultTransport` and says so.
+- **A received packet's IP TTL.** `udp_recv_from` does not report it, so
+  `MdnsDatagram.ip_ttl` is always `-1`, which means unknown and not bad:
+  refusing every packet on a platform that cannot report the TTL would
+  be worse than not checking. `mdnsquery.accept_response` takes the
+  number as an argument, so a caller on a platform that can read it
+  still gets the check.
 - **IPv6.** `udp_socket` is IPv4 only, so the `ff02::fb` group is out of
   reach.
 - **DNS-SD over unicast DNS.** RFC 6763 works over ordinary DNS as well,
   with a different way of discovering which domains to browse. That
   needs a resolver, and this package has none.
-- **Interface hot-plug.** `mdnssock.interface_addresses` answers what is
-  there now. Noticing that a laptop joined a different network is a
-  platform-specific notification.
+- **Interface hot-plug.** Noticing that a laptop joined a different
+  network is a platform-specific notification, and it would have to
+  arrive as an address for `open` to bind to: the same missing row as
+  above.
 - **Sleep proxy, DNS Long-Lived Queries and DNS Push.** Each is its own
   specification, and none is needed to find a printer.
 - **A thread, a scheduler and a loop.** The state machines say when; the
@@ -329,8 +319,9 @@ once and drives `mdnstime` for the schedule.
 ## Tests
 
 ```bash
-novo test tests/mdnsclaim_tests.nv       # 15 tests: claiming and the timing rules
-novo test tests/mdnsbrowse_tests.nv      # 15 tests: browsing, the cache and answering
+novo test tests/mdnsclaim_tests.nv      # 15 tests: claiming and the timing rules
+novo test tests/mdnsbrowse_tests.nv     # 15 tests: browsing, the cache and answering
+novo test tests/mdns_edge_tests.nv      # 37 tests: the wire, the class bit, the TTL of zero
 ```
 
 The expected values are RFC 6762's and RFC 6763's own: the probe count
@@ -344,47 +335,18 @@ section 6.
 Not one of these tests sleeps. A complete claim — three probes 250
 milliseconds apart, a conflict, a rename, three more probes and two
 announcements — is a sequence of calls with numbers in them, and it runs
-in microseconds. The suite also asserts that the multicast group cannot
-be joined on this toolchain, so the gap named above is a failing
-assertion rather than a paragraph.
+in microseconds.
 
-The tests compile today and fail at run, each on the
-`not implemented: mdns-nv.<module>.<fn>` panic that is its body. That is
-the expected state of an interface release. They turn green one at a
-time as bodies land.
-
-## Implementation status
-
-| Item | Implemented |
-| --- | --- |
-| `mdnstime`'s constants: the class bit and mask, the port, the group, the IP TTL, the two record lifetimes, the probe and announce counts and intervals, the deferral bounds, the duplicate window, the query bounds and the conflict ceiling | yes (they are constants) |
-| `mdnssd.MDNS_DOMAIN`, `.MDNS_SERVICE_ENUM`, `.MDNS_TXT_KEY_MAX`, `.MDNS_TXT_SOFT_MAX` | yes (they are constants) |
-| `mdnsfault.MdnsFault`, `.rename_would_help`, the `message` implementation | no |
-| `mdnstime.class_bits`, `.has_class_bit`, `.with_class_bit` | no |
-| `mdnstime.probe_at_ms`, `.announce_at_ms`, `.defer_ms`, `.is_suppressed` | no |
-| `mdnstime.refresh_at_ms`, `.expires_at_ms`, `.may_suppress`, `.remaining_ttl` | no |
-| `mdnstime.next_query_ms`, `.conflict_backoff_ms`, `.default_ttl_for` | no |
-| `mdnsrec.class_of`, `.cache_flush_of`, `.with_cache_flush`, `.qclass_of`, `.unicast_wanted`, `.with_unicast_wanted` | no |
-| `mdnsrec.is_goodbye`, `.as_goodbye`, `.is_legacy_query`, `.for_legacy` | no |
-| `mdnsrec.query_message`, `.response_message`, `.legacy_response`, `.probe_message` | no |
-| `mdnsrec.is_probe`, `.is_response`, `.has_more_known_answers` | no |
-| `mdnsrec.same_key`, `.same_record`, `.canonical_rdata`, `.default_ttl` | no |
-| `mdnssd.service_of_text`, `.service`, `.with_subtype`, `.service_text`, `.service_name`, `.subtype_name` | no |
-| `mdnssd.instance`, `.full_name`, `.instance_of`, `.host_name`, `.is_local` | no |
-| `mdnssd.txt_pairs`, `.txt_get`, `.txt_record`, `.txt_pair`, `.txt_flag` | no |
-| `mdnssd.records_for`, `.additionals_for`, `.enumeration_record`, `.renamed`, `.renamed_host` | no |
-| `mdnsclaim.claim`, `.poll`, `.sent_at`, `.saw_message`, `.rename`, `.leave` | no |
-| `mdnsclaim.wins_tiebreak`, `.conflicts_with`, `.state_of`, `.conflicts_of`, `.is_held`, `.records_of` | no |
-| `mdnsclaim.probe_message_of`, `.announcement_of`, `.goodbye_of` | no |
-| `mdnsquery.cache`, `.feed`, `.changes_of`, `.expire`, `.lookup`, `.entries_of`, `.entry_count` | no |
-| `mdnsquery.due_for_refresh`, `.refresh_sent` | no |
-| `mdnsquery.browse`, `.browse_due`, `.browse_message`, `.browse_sent` | no |
-| `mdnsquery.known_answers`, `.is_known`, `.instances_of`, `.accept_response` | no |
-| `mdnsresp.responder`, `.plan`, `.suppress`, `.message_of`, `.sent_at` | no |
-| `mdnsresp.answers_question`, `.answers_for`, `.is_unique`, `.recently_sent` | no |
-| `mdnsresp.split_response`, `.split_known_answers`, `.records_of`, `.with_record`, `.without_name` | no |
-| `mdnssock.open`, `.join_group`, `.close`, `.send_multicast`, `.send_to`, `.recv` | no |
-| `mdnssock.now_ms`, `.is_link_local`, `.interface_addresses`, `.group_address` | no |
+The third suite is the one the first two leave lines for. It pins the
+four properties a reader cannot get wrong — a compression pointer that
+lands in the middle of a name and a pointer chain that is refused rather
+than followed, a name compared case-insensitively and label by label,
+the top bit of the class field read as the flag it is, and a TTL of zero
+read as "delete this" rather than "expires in a moment" — and then
+closes the remaining lines, including the socket surface, which it
+reaches through a socket the file builds itself so that the receive, the
+send and the address comparisons run whatever the machine's multicast
+route happens to be doing.
 
 ## Licence
 

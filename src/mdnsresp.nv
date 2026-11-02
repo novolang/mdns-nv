@@ -1,7 +1,5 @@
 // mdnsresp.nv — answering, and the four reasons not to.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // `[]` THROUGHOUT, AND THE CLOCK IS AN ARGUMENT.
 //
 // MOST OF A RESPONDER IS DECIDING NOT TO ANSWER.  A query arrives and
@@ -18,6 +16,98 @@
 // when it overhears another responder answering in the deferral window,
 // and `message_of` is the last step.  Three functions, because the
 // middle one is the one that would otherwise not exist.
+
+use dns_codec
+use mdnsquery
+use mdnsrec
+use mdnssd
+use mdnstime
+
+// ── Reading a responder ─────────────────────────────────────────────
+
+// Whether a question asks for a record's type.  The ANY type asks for
+// everything, which is what a probe asks.
+@tier(app)
+fn question_matches(q: DnsQuestion, r: DnsRecord) -> Bool
+    let asked = dns_codec.type_code(q.question_type)
+    asked == 255 or asked == dns_codec.type_code(mdnsrec.type_of(r))
+
+// Whether a responder holds a record with this one's name, type and
+// class, whatever its rdata.
+@tier(app)
+fn holds(r: MdnsResponder, record: DnsRecord) -> Bool
+    var found = false
+    for rec in r.records
+        if mdnsrec.same_key(rec, record)
+            found = true
+    found
+
+// Whether a list already holds a record with this one's key.
+@tier(app)
+fn has_key(records: [DnsRecord], record: DnsRecord) -> Bool
+    var found = false
+    for rec in records
+        if mdnsrec.same_key(rec, record)
+            found = true
+    found
+
+// Whether another responder's message already says this record.
+@tier(app)
+fn covered_by(heard: DnsMessage, record: DnsRecord) -> Bool
+    var found = false
+    for a in heard.answers
+        if mdnsrec.same_key(a, record) and mdnsrec.canonical_rdata(a) == mdnsrec.canonical_rdata(record)
+            found = true
+    found
+
+// Where a plan's response goes: the asker for a unicast one, and the
+// group — which the empty string means — for everything else.
+@tier(app)
+fn destination(unicast: Bool, from: Str) -> Str
+    if unicast
+        from
+    else
+        ""
+
+// The additionals that ride on a packet: the caller's own on the first,
+// none on the rest, because they describe the records that are there.
+@tier(app)
+fn extras_for(chunks_so_far: Int, extras: [DnsRecord]) -> [DnsRecord]
+    if chunks_so_far == 0
+        extras[:]
+    else
+        []
+
+// Whether a response carrying these records fits in the budget.
+@tier(app)
+fn response_fits(answers: [DnsRecord], extras: [DnsRecord], max_bytes: Int) -> Bool
+    list.len(dns_codec.encode_message(mdnsrec.response_message(answers, extras))) <= max_bytes
+
+// Whether a query carrying these known answers fits in the budget.
+@tier(app)
+fn query_fits(questions: [DnsQuestion], known: [DnsRecord], max_bytes: Int) -> Bool
+    list.len(dns_codec.encode_message(query_part(questions, known, false))) <= max_bytes
+
+// A query message with the truncated bit set or clear.
+//
+// In mDNS that bit means MORE KNOWN ANSWERS FOLLOW and not "retry over
+// TCP": there is no TCP.  A responder that read it the other way
+// answers before the rest of the known answers arrive.
+@tier(app)
+fn query_part(questions: [DnsQuestion], known: [DnsRecord], more: Bool) -> DnsMessage
+    DnsMessage { header: DnsHeader { id: 0,
+                                     flags: DnsFlags { response: false, opcode: DnsStandardQuery,
+                                                       authoritative: false, truncated: more,
+                                                       recursion_desired: false,
+                                                       recursion_available: false, z: false,
+                                                       authentic_data: false,
+                                                       checking_disabled: false,
+                                                       rcode: DnsNoError },
+                                     question_count: list.len(questions),
+                                     answer_count: list.len(known),
+                                     authority_count: 0, additional_count: 0 },
+                 questions: questions, answers: known,
+                 authorities: [], additionals: [] }
 
 // A response waiting to go out.
 pub struct MdnsPlan
@@ -51,8 +141,14 @@ pub struct MdnsResponder
 // fn r(rs: [DnsRecord]) -> MdnsResponder
 //     mdnsresp.responder(rs)
 // ```
-pub fn responder(records: [DnsRecord]) -> MdnsResponder []
-    todo("mdns-nv.mdnsresp.responder")
+pub @tier(app)
+fn responder(records: [DnsRecord]) -> MdnsResponder []
+    // Nothing has been sent yet, and the stamp that says so is one
+    // duplicate window BEFORE any clock: a fresh responder is never
+    // inside its own suppression window, whatever the caller's `now`
+    // is.
+    let stamps: [Int] = records |> list.map(_r => -mdnstime.MDNS_DUPLICATE_WINDOW_MS)
+    MdnsResponder { records: records[:], last_sent_ms: stamps }
 
 // What to send in reply to a query, and when.
 //
@@ -67,9 +163,51 @@ pub fn responder(records: [DnsRecord]) -> MdnsResponder []
 // fn p(r: MdnsResponder, q: DnsMessage, now: Int) -> ?MdnsPlan
 //     mdnsresp.plan(r, q, "10.0.0.7", 5353, now, 61)
 // ```
-pub fn plan(r: MdnsResponder, query: DnsMessage, from: Str, from_port: Int, now_ms: Int,
-            draw: Int) -> ?MdnsPlan []
-    todo("mdns-nv.mdnsresp.plan")
+pub @tier(app)
+fn plan(r: MdnsResponder, query: DnsMessage, from: Str, from_port: Int, now_ms: Int,
+        draw: Int) -> ?MdnsPlan []
+    // A RESPONSE IS NOT A QUERY and a query with no question asks for
+    // nothing.
+    if mdnsrec.is_response(query)
+        return None
+    if list.len(query.questions) == 0
+        return None
+    // Whether the answer goes back by unicast: a legacy querier cannot
+    // be told anything by multicast, and the unicast-response bit of a
+    // question asks for the same thing.
+    var unicast = mdnsrec.is_legacy_query(from_port)
+    var answers: [DnsRecord] = []
+    for q in query.questions
+        if mdnsrec.unicast_wanted(q)
+            unicast = true
+        for rec in answers_for(r, q)
+            // Three of the four reasons not to answer are here: the
+            // record is already in the query's known answers, it went
+            // out in the last second, or the question is not this
+            // responder's — which `answers_for` has already said.
+            if not has_key(answers, rec) and not mdnsquery.is_known(query, rec) and not recently_sent(r, rec, now_ms)
+                answers = list.push(answers, rec)
+    if list.len(answers) == 0
+        return None
+    // The SRV, TXT and address that make a PTR answer usable on its own.
+    var extras: [DnsRecord] = []
+    for a in answers
+        for extra in mdnssd.additionals_for(a, r.records)
+            if not has_key(answers, extra) and not has_key(extras, extra)
+                extras = list.push(extras, extra)
+    // A SHARED answer is deferred so that several responders aggregate
+    // into one burst instead of colliding; a unique one goes now,
+    // because nobody else can answer it.  A unicast response is not
+    // deferred at all — the asker is waiting for it alone.
+    var at = now_ms
+    var deferred = false
+    for a in answers
+        if not is_unique(r, a)
+            deferred = true
+    if deferred and not unicast
+        at = now_ms + mdnstime.defer_ms(draw)
+    Some(MdnsPlan { answers: answers, additionals: extras, at_ms: at,
+                    unicast: unicast, to: destination(unicast, from) })
 
 // Drop from a plan anything another responder has just answered.
 //
@@ -81,24 +219,57 @@ pub fn plan(r: MdnsResponder, query: DnsMessage, from: Str, from_port: Int, now_
 // A responder without this sends the second copy of every shared
 // answer on the link, which is invisible with two devices and doubles
 // the traffic with fifty.
-pub fn suppress(p: MdnsPlan, heard: DnsMessage) -> ?MdnsPlan []
-    todo("mdns-nv.mdnsresp.suppress")
+pub @tier(app)
+fn suppress(p: MdnsPlan, heard: DnsMessage) -> ?MdnsPlan []
+    // Between planning and sending, somebody else may have said the
+    // same thing.  What is dropped is the record another responder has
+    // just multicast — same key AND same rdata, because a different
+    // rdata is a different answer and not a duplicate.
+    var kept: [DnsRecord] = []
+    for a in p.answers
+        if not covered_by(heard, a)
+            kept = list.push(kept, a)
+    if list.len(kept) == 0
+        return None
+    Some(MdnsPlan { answers: kept, additionals: p.additionals[:], at_ms: p.at_ms,
+                    unicast: p.unicast, to: p.to })
 
 // The message a plan sends.
-pub fn message_of(p: MdnsPlan, query: DnsMessage) -> DnsMessage []
-    todo("mdns-nv.mdnsresp.message_of")
+pub @tier(app)
+fn message_of(p: MdnsPlan, query: DnsMessage) -> DnsMessage []
+    if p.unicast
+        // A legacy querier never heard the question, so it gets it back
+        // — with the cache-flush bit cleared and the lifetime capped.
+        mdnsrec.legacy_response(query, p.answers)
+    else
+        mdnsrec.response_message(p.answers, p.additionals)
 
 // Record that a plan's records were sent, for the duplicate window.
-pub fn sent_at(r: MdnsResponder, p: MdnsPlan, now_ms: Int) -> MdnsResponder []
-    todo("mdns-nv.mdnsresp.sent_at")
+pub @tier(app)
+fn sent_at(r: MdnsResponder, p: MdnsPlan, now_ms: Int) -> MdnsResponder []
+    var stamps: [Int] = []
+    for i in 0..list.len(r.records)
+        var stamp = r.last_sent_ms[i]
+        for a in p.answers
+            if mdnsrec.same_key(r.records[i], a)
+                stamp = now_ms
+        stamps = list.push(stamps, stamp)
+    MdnsResponder { records: r.records[:], last_sent_ms: stamps }
 
 // Whether this responder holds an answer for a question.
-pub fn answers_question(r: MdnsResponder, q: DnsQuestion) -> Bool []
-    todo("mdns-nv.mdnsresp.answers_question")
+pub @tier(app)
+fn answers_question(r: MdnsResponder, q: DnsQuestion) -> Bool []
+    list.len(answers_for(r, q)) > 0
 
 // The records that answer a question.
-pub fn answers_for(r: MdnsResponder, q: DnsQuestion) -> [DnsRecord] []
-    todo("mdns-nv.mdnsresp.answers_for")
+pub @tier(app)
+fn answers_for(r: MdnsResponder, q: DnsQuestion) -> [DnsRecord] []
+    var out: [DnsRecord] = []
+    for rec in r.records
+        if dns_codec.name_eq(rec.name, q.name) and question_matches(q, rec)
+            if dns_codec.class_code(mdnsrec.class_of(rec)) == dns_codec.class_code(mdnsrec.qclass_of(q))
+                out = list.push(out, rec)
+    out
 
 // Whether a record is unique to this responder or shared with others.
 //
@@ -111,12 +282,25 @@ pub fn answers_for(r: MdnsResponder, q: DnsQuestion) -> [DnsRecord] []
 //
 // A responder that treated everything as unique is the one that makes a
 // browse for `_ipp._tcp` produce forty simultaneous packets.
-pub fn is_unique(r: MdnsResponder, record: DnsRecord) -> Bool []
-    todo("mdns-nv.mdnsresp.is_unique")
+pub @tier(app)
+fn is_unique(r: MdnsResponder, record: DnsRecord) -> Bool []
+    // A PTR is SHARED: every instance of the type answers it, which is
+    // exactly why the deferral exists.  Everything else — an address, an
+    // SRV, a TXT — is one responder's to answer alone, and a record this
+    // responder does not hold is nobody's here.
+    match record.data
+        RdataPtr(_) => false
+        _           => holds(r, record)
 
 // Whether a record was multicast recently enough to stay quiet about.
-pub fn recently_sent(r: MdnsResponder, record: DnsRecord, now_ms: Int) -> Bool []
-    todo("mdns-nv.mdnsresp.recently_sent")
+pub @tier(app)
+fn recently_sent(r: MdnsResponder, record: DnsRecord, now_ms: Int) -> Bool []
+    // A record this responder does not hold has not been sent by it.
+    var sent = -mdnstime.MDNS_DUPLICATE_WINDOW_MS
+    for i in 0..list.len(r.records)
+        if i < list.len(r.last_sent_ms) and mdnsrec.same_key(r.records[i], record)
+            sent = r.last_sent_ms[i]
+    mdnstime.is_suppressed(sent, now_ms)
 
 // Split a response that does not fit into several that do.
 //
@@ -124,28 +308,86 @@ pub fn recently_sent(r: MdnsResponder, record: DnsRecord, now_ms: Int) -> Bool [
 // several datagrams and not a truncated one.  The rule is that a
 // response may be split freely; it is a QUERY's known-answer list that
 // has to set the truncated bit and follow within 500 milliseconds.
-pub fn split_response(m: DnsMessage, max_bytes: Int) -> [DnsMessage] []
-    todo("mdns-nv.mdnsresp.split_response")
+pub @tier(app)
+fn split_response(m: DnsMessage, max_bytes: Int) -> [DnsMessage] []
+    // mDNS HAS NO TCP FALLBACK: a response too large for one datagram
+    // is several datagrams.  Only the first carries the additionals,
+    // because they describe the records that are in it.
+    var out: [DnsMessage] = []
+    var current: [DnsRecord] = []
+    for a in m.answers
+        var next = current[:]
+        next = list.push(next, a)
+        if list.len(current) > 0 and not response_fits(next, extras_for(list.len(out), m.additionals), max_bytes)
+            out = list.push(out, mdnsrec.response_message(current, extras_for(list.len(out), m.additionals)))
+            var one: [DnsRecord] = []
+            one = list.push(one, a)
+            current = one
+        else
+            current = next
+    if list.len(current) > 0
+        out = list.push(out, mdnsrec.response_message(current, extras_for(list.len(out), m.additionals)))
+    else if list.len(out) == 0
+        // A response with no records at all is still one packet.
+        out = list.push(out, mdnsrec.response_message([], extras_for(list.len(out), m.additionals)))
+    out
 
 // Split a query's known answers across several packets.
 //
 // Each packet but the last sets the truncated bit, which in mDNS means
 // "more known answers follow" rather than "retry over TCP".  A
 // responder waits 400 to 500 milliseconds for them before answering.
-pub fn split_known_answers(m: DnsMessage, max_bytes: Int) -> [DnsMessage] []
-    todo("mdns-nv.mdnsresp.split_known_answers")
+pub @tier(app)
+fn split_known_answers(m: DnsMessage, max_bytes: Int) -> [DnsMessage] []
+    // The records are packed first and the bit is set afterwards,
+    // because whether a packet is the last one is not known while it is
+    // being filled.
+    var chunks: [[DnsRecord]] = []
+    var current: [DnsRecord] = []
+    for a in m.answers
+        var next = current[:]
+        next = list.push(next, a)
+        if list.len(current) > 0 and not query_fits(m.questions, next, max_bytes)
+            chunks = list.push(chunks, current)
+            var one: [DnsRecord] = []
+            one = list.push(one, a)
+            current = one
+        else
+            current = next
+    chunks = list.push(chunks, current)
+    let n = list.len(chunks)
+    // Every packet but the last says more are coming.
+    list.range(0, n) |> list.map(i => query_part(m.questions[:], chunks[i], i + 1 < n))
 
 // The responder's records, for a caller that wants to see them.
-pub fn records_of(r: MdnsResponder) -> [DnsRecord] []
-    todo("mdns-nv.mdnsresp.records_of")
+pub @tier(app)
+fn records_of(r: MdnsResponder) -> [DnsRecord] []
+    r.records[:]
 
 // The same responder with one more record.
-pub fn with_record(r: MdnsResponder, record: DnsRecord) -> MdnsResponder []
-    todo("mdns-nv.mdnsresp.with_record")
+pub @tier(app)
+fn with_record(r: MdnsResponder, record: DnsRecord) -> MdnsResponder []
+    var stamps = list.clone(r.last_sent_ms)
+    stamps = list.push(stamps, -mdnstime.MDNS_DUPLICATE_WINDOW_MS)
+    var records = list.clone(r.records)
+    records = list.push(records, record)
+    MdnsResponder { records: records, last_sent_ms: stamps }
 
 // The same responder without the records under a name.
 //
 // What a service being withdrawn does, after its goodbyes have gone
 // out.
-pub fn without_name(r: MdnsResponder, name: DnsName) -> MdnsResponder []
-    todo("mdns-nv.mdnsresp.without_name")
+pub @tier(app)
+fn without_name(r: MdnsResponder, name: DnsName) -> MdnsResponder []
+    // The stamps are parallel and have to stay so: a record's index is
+    // where its last-sent instant lives.
+    var records: [DnsRecord] = []
+    var stamps: [Int] = []
+    for i in 0..list.len(r.records)
+        if not dns_codec.name_eq(r.records[i].name, name)
+            records = list.push(records, r.records[i])
+            if i < list.len(r.last_sent_ms)
+                stamps = list.push(stamps, r.last_sent_ms[i])
+            else
+                stamps = list.push(stamps, -mdnstime.MDNS_DUPLICATE_WINDOW_MS)
+    MdnsResponder { records: records, last_sent_ms: stamps }

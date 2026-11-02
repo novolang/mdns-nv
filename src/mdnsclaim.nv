@@ -1,8 +1,6 @@
 // mdnsclaim.nv — probing, announcing, and what happens when somebody
 // else already has the name.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // `[]` THROUGHOUT, AND THE CLOCK IS AN ARGUMENT TO EVERY CALL.  That
 // is the whole design: the state machine performs nothing, waits for
 // nothing, and says what to do and WHEN.  A complete claim — three
@@ -25,6 +23,107 @@
 // wins.  The loser renames.  A responder that deferred to whoever it
 // heard from first does not converge, because both of them heard the
 // other first.
+
+use dns_codec
+use mdnsfault
+use mdnsrec
+use mdnstime
+
+// ── The state the messages are read against ─────────────────────────
+
+// A claim that is still worth defending: everything except idle, done,
+// leaving and given up.
+@tier(app)
+fn is_live(state: MdnsClaimState) -> Bool
+    match state
+        MdnsClaimProbing(_)    => true
+        MdnsClaimRenaming(_)   => true
+        MdnsClaimAnnouncing(_) => true
+        MdnsClaimHeld          => true
+        _                      => false
+
+// Whether a claim is still probing, which is the only phase a
+// simultaneous probe can be tie-broken in.
+@tier(app)
+fn is_probing(state: MdnsClaimState) -> Bool
+    match state
+        MdnsClaimProbing(_)  => true
+        MdnsClaimRenaming(_) => true
+        _                    => false
+
+// The same claim in another state, with the phase clock set.
+@tier(app)
+fn with_state(c: MdnsClaim, state: MdnsClaimState, phase_started_ms: Int) -> MdnsClaim
+    MdnsClaim { name: c.name, records: c.records[:], state: state,
+                phase_started_ms: phase_started_ms, jitter_ms: c.jitter_ms,
+                conflicts: c.conflicts }
+
+// A conflict was seen: one more on the count, and the name has to
+// change — which is the caller's next call, because what a name
+// becomes is DNS-SD's business and not mDNS's.
+@tier(app)
+fn conflicted(c: MdnsClaim, now_ms: Int) -> MdnsClaim
+    let n = c.conflicts + 1
+    var next = MdnsClaimRenaming(n)
+    if n > mdnstime.MDNS_MAX_CONFLICTS
+        next = MdnsClaimGaveUp
+    MdnsClaim { name: c.name, records: c.records[:], state: next,
+                phase_started_ms: now_ms, jitter_ms: c.jitter_ms, conflicts: n }
+
+// ── The tiebreak, over wire bytes ───────────────────────────────────
+
+// One record's half of the comparison: class without the flush bit,
+// then the type, then the canonical rdata, each big-endian so that a
+// byte compare is the numeric compare § 8.2 asks for.
+//
+// The class bit is CLEARED and not compared.  It is not part of the
+// class — § 10.2 borrowed it — and two hosts that disagreed about it
+// would break the tie differently, which is the one thing the rule
+// cannot survive.
+@tier(app)
+fn tiebreak_record(r: DnsRecord) -> [u8]
+    var out: [u8] = []
+    let cls = mdnstime.class_bits(dns_codec.class_code(r.record_class))
+    let kind = dns_codec.type_code(mdnsrec.type_of(r))
+    out = list.push(out, (cls >> 8) as u8)
+    out = list.push(out, (cls & 255) as u8)
+    out = list.push(out, (kind >> 8) as u8)
+    out = list.push(out, (kind & 255) as u8)
+    list.concat(out, mdnsrec.canonical_rdata(r))
+
+// Every proposed record, in order, as one comparison key.
+@tier(app)
+fn tiebreak_bytes(records: [DnsRecord]) -> [u8]
+    var out: [u8] = []
+    for r in records
+        out = list.concat(out, tiebreak_record(r))
+    out
+
+// Two byte strings compared the way § 8.2 says: unsigned, byte by byte,
+// and a prefix is smaller than what it is a prefix of.
+@tier(app)
+fn compare_bytes(a: [u8], b: [u8]) -> Int
+    var upto = list.len(a)
+    if list.len(b) < upto
+        upto = list.len(b)
+    var verdict = 0
+    var i = 0
+    while i < upto and verdict == 0
+        let x = a[i] as Int
+        let y = b[i] as Int
+        if x < y
+            verdict = -1
+        else if x > y
+            verdict = 1
+        i = i + 1
+    if verdict != 0
+        return verdict
+    if list.len(a) < list.len(b)
+        -1
+    elif list.len(a) > list.len(b)
+        1
+    else
+        0
 
 // Where a claim is.
 pub enum MdnsClaimState
@@ -92,19 +191,87 @@ pub struct MdnsClaim
 // fn start(n: DnsName, rs: [DnsRecord], now: Int) -> MdnsClaim
 //     mdnsclaim.claim(n, rs, now, 137)
 // ```
-pub fn claim(name: DnsName, records: [DnsRecord], now_ms: Int, jitter_ms: Int) -> MdnsClaim []
-    todo("mdns-nv.mdnsclaim.claim")
+pub @tier(app)
+fn claim(name: DnsName, records: [DnsRecord], now_ms: Int, jitter_ms: Int) -> MdnsClaim []
+    // Probing starts at probe zero, and the phase clock is the
+    // caller's `now`.
+    MdnsClaim { name: name, records: records[:], state: MdnsClaimProbing(0),
+                phase_started_ms: now_ms, jitter_ms: jitter_ms, conflicts: 0 }
 
 // What to do at `now_ms`.
 //
 // The pump.  Called when the caller's timer fires and after every
 // `saw_*`, and the value it answers is the whole of the instruction.
-pub fn poll(c: MdnsClaim, now_ms: Int) -> MdnsClaimStep []
-    todo("mdns-nv.mdnsclaim.poll")
+pub @tier(app)
+fn poll(c: MdnsClaim, now_ms: Int) -> MdnsClaimStep []
+    match c.state
+        MdnsClaimIdle             => MdnsClaimWait(now_ms)
+        MdnsClaimProbing(sent)    =>
+            if sent >= mdnstime.MDNS_PROBE_COUNT
+                // The probes are all out and `sent_at` has not been
+                // told so.  Nothing to send until it is.
+                MdnsClaimWait(c.phase_started_ms)
+            else
+                let at = mdnstime.probe_at_ms(c.phase_started_ms, c.jitter_ms, sent)
+                if now_ms < at
+                    MdnsClaimWait(at)
+                else
+                    MdnsClaimSend(probe_message_of(c), at)
+        MdnsClaimRenaming(_)      =>
+            // A conflict is on the count and the name has NOT been
+            // changed yet — probing the name we have just been told is
+            // taken is the one thing the probe exists to avoid.  The
+            // caller calls `rename`, and this is what it gets until it
+            // does.
+            MdnsClaimWait(c.phase_started_ms)
+        MdnsClaimAnnouncing(sent) =>
+            if sent >= mdnstime.MDNS_ANNOUNCE_COUNT
+                MdnsClaimReady(c.name)
+            else
+                let at = mdnstime.announce_at_ms(c.phase_started_ms, sent)
+                if now_ms < at
+                    MdnsClaimWait(at)
+                else
+                    MdnsClaimSend(announcement_of(c), at)
+        MdnsClaimHeld             => MdnsClaimReady(c.name)
+        MdnsClaimLeaving(sent)    =>
+            if sent >= mdnstime.MDNS_ANNOUNCE_COUNT
+                MdnsClaimGone
+            else
+                let at = mdnstime.announce_at_ms(c.phase_started_ms, sent)
+                if now_ms < at
+                    MdnsClaimWait(at)
+                else
+                    MdnsClaimSend(goodbye_of(c), at)
+        MdnsClaimDone             => MdnsClaimGone
+        MdnsClaimGaveUp           => MdnsClaimFailed(MdnsFaultTooManyConflicts(c.conflicts))
 
 // Record that the message `poll` asked for was sent.
-pub fn sent_at(c: MdnsClaim, now_ms: Int) -> MdnsClaim []
-    todo("mdns-nv.mdnsclaim.sent_at")
+pub @tier(app)
+fn sent_at(c: MdnsClaim, now_ms: Int) -> MdnsClaim []
+    match c.state
+        MdnsClaimProbing(sent)    =>
+            if sent + 1 >= mdnstime.MDNS_PROBE_COUNT
+                // The last probe is out, so the announcing phase starts
+                // NOW: the first announcement is immediate, and this is
+                // the instant it is immediate from.
+                with_state(c, MdnsClaimAnnouncing(0), now_ms)
+            else
+                // The probing schedule runs from the phase's start, not
+                // from when the last probe actually went out.
+                with_state(c, MdnsClaimProbing(sent + 1), c.phase_started_ms)
+        MdnsClaimAnnouncing(sent) =>
+            if sent + 1 >= mdnstime.MDNS_ANNOUNCE_COUNT
+                with_state(c, MdnsClaimHeld, now_ms)
+            else
+                with_state(c, MdnsClaimAnnouncing(sent + 1), c.phase_started_ms)
+        MdnsClaimLeaving(sent)    =>
+            if sent + 1 >= mdnstime.MDNS_ANNOUNCE_COUNT
+                with_state(c, MdnsClaimDone, now_ms)
+            else
+                with_state(c, MdnsClaimLeaving(sent + 1), c.phase_started_ms)
+        // Nothing was sent, so there is nothing to record.
+        _                         => c
 
 // Feed a message that arrived while probing.
 //
@@ -112,8 +279,20 @@ pub fn sent_at(c: MdnsClaim, now_ms: Int) -> MdnsClaim []
 // carrying one of the names being claimed is a conflict outright.  A
 // PROBE carrying one of them is a simultaneous probe, and
 // `wins_tiebreak` decides which of the two renames.
-pub fn saw_message(c: MdnsClaim, m: DnsMessage, now_ms: Int) -> MdnsClaim []
-    todo("mdns-nv.mdnsclaim.saw_message")
+pub @tier(app)
+fn saw_message(c: MdnsClaim, m: DnsMessage, now_ms: Int) -> MdnsClaim []
+    if not is_live(c.state)
+        return c
+    if conflicts_with(c, m)
+        return conflicted(c, now_ms)
+    // A probe from another host is not a conflict — it is a
+    // simultaneous claim, and § 8.2 decides it the same way on both
+    // hosts.  A probe while we are NOT probing is somebody else's
+    // business and is left alone.
+    if is_probing(c.state) and mdnsrec.is_probe(m)
+        if not wins_tiebreak(c.records, m.authorities)
+            return conflicted(c, now_ms)
+    c
 
 // Rename and start probing again.
 //
@@ -121,13 +300,20 @@ pub fn saw_message(c: MdnsClaim, m: DnsMessage, now_ms: Int) -> MdnsClaim []
 // DNS-SD's business rather than mDNS's — `mdnssd.renamed` is the rule
 // for a service instance and `mdnssd.renamed_host` for a hostname, and
 // a responder claiming something that is neither has its own.
-pub fn rename(c: MdnsClaim, name: DnsName, records: [DnsRecord], now_ms: Int,
-              jitter_ms: Int) -> MdnsClaim []
-    todo("mdns-nv.mdnsclaim.rename")
+pub @tier(app)
+fn rename(c: MdnsClaim, name: DnsName, records: [DnsRecord], now_ms: Int,
+          jitter_ms: Int) -> MdnsClaim []
+    // Counted already: `saw_message` is what saw the conflict.  This
+    // call is the name change itself, and probing restarts from zero
+    // with the caller's new jitter.
+    MdnsClaim { name: name, records: records[:], state: MdnsClaimProbing(0),
+                phase_started_ms: now_ms, jitter_ms: jitter_ms,
+                conflicts: c.conflicts }
 
 // Begin leaving: two goodbyes, a second apart.
-pub fn leave(c: MdnsClaim, now_ms: Int) -> MdnsClaim []
-    todo("mdns-nv.mdnsclaim.leave")
+pub @tier(app)
+fn leave(c: MdnsClaim, now_ms: Int) -> MdnsClaim []
+    with_state(c, MdnsClaimLeaving(0), now_ms)
 
 // Whether this claim beats another host's simultaneous probe.
 //
@@ -144,8 +330,9 @@ pub fn leave(c: MdnsClaim, now_ms: Int) -> MdnsClaim []
 // fn wins(mine: [DnsRecord], theirs: [DnsRecord]) -> Bool
 //     mdnsclaim.wins_tiebreak(mine, theirs)
 // ```
-pub fn wins_tiebreak(mine: [DnsRecord], theirs: [DnsRecord]) -> Bool []
-    todo("mdns-nv.mdnsclaim.wins_tiebreak")
+pub @tier(app)
+fn wins_tiebreak(mine: [DnsRecord], theirs: [DnsRecord]) -> Bool []
+    compare_bytes(tiebreak_bytes(mine), tiebreak_bytes(theirs)) > 0
 
 // Whether a message conflicts with this claim.
 //
@@ -153,24 +340,45 @@ pub fn wins_tiebreak(mine: [DnsRecord], theirs: [DnsRecord]) -> Bool []
 // names with DIFFERENT rdata.  The same rdata is not a conflict: it is
 // this host's own announcement coming back off the link, which happens
 // on every interface with multicast loopback on.
-pub fn conflicts_with(c: MdnsClaim, m: DnsMessage) -> Bool []
-    todo("mdns-nv.mdnsclaim.conflicts_with")
+pub @tier(app)
+fn conflicts_with(c: MdnsClaim, m: DnsMessage) -> Bool []
+    // A PROBE IS NOT A CONFLICT and is not asked about here: two
+    // probes are settled by the tiebreak, and a probe that loses is
+    // handled by the caller of this function.
+    if not mdnsrec.is_response(m)
+        return false
+    var out = false
+    for answer in m.answers
+        for mine in c.records
+            // The SAME RDATA is this host's own answer coming back off
+            // the link, which happens on every interface with multicast
+            // loopback on; a responder that renamed on that never keeps
+            // a name.
+            if mdnsrec.same_key(answer, mine) and mdnsrec.canonical_rdata(answer) != mdnsrec.canonical_rdata(mine)
+                out = true
+    out
 
 // Where the claim is.
-pub fn state_of(c: MdnsClaim) -> MdnsClaimState []
-    todo("mdns-nv.mdnsclaim.state_of")
+pub @tier(app)
+fn state_of(c: MdnsClaim) -> MdnsClaimState []
+    c.state
 
 // How many times the name has been changed.
-pub fn conflicts_of(c: MdnsClaim) -> Int []
-    todo("mdns-nv.mdnsclaim.conflicts_of")
+pub @tier(app)
+fn conflicts_of(c: MdnsClaim) -> Int []
+    c.conflicts
 
 // Whether the name is held and the records may be served.
-pub fn is_held(c: MdnsClaim) -> Bool []
-    todo("mdns-nv.mdnsclaim.is_held")
+pub @tier(app)
+fn is_held(c: MdnsClaim) -> Bool []
+    match c.state
+        MdnsClaimHeld => true
+        _             => false
 
 // The records this claim serves.
-pub fn records_of(c: MdnsClaim) -> [DnsRecord] []
-    todo("mdns-nv.mdnsclaim.records_of")
+pub @tier(app)
+fn records_of(c: MdnsClaim) -> [DnsRecord] []
+    c.records[:]
 
 // The probe message for the `n`th probe.
 //
@@ -178,17 +386,24 @@ pub fn records_of(c: MdnsClaim) -> [DnsRecord] []
 // message, and because the authority section is the part most likely to
 // be left out — a probe without it is a query, and a query does not
 // break a tie.
-pub fn probe_message_of(c: MdnsClaim) -> DnsMessage []
-    todo("mdns-nv.mdnsclaim.probe_message_of")
+pub @tier(app)
+fn probe_message_of(c: MdnsClaim) -> DnsMessage []
+    mdnsrec.probe_message(c.name, c.records[:])
 
 // The announcement message.
 //
 // Every claimed record, with the cache-flush bit set on all of them —
 // which is what tells the link to replace whatever it had rather than
 // hold both answers.
-pub fn announcement_of(c: MdnsClaim) -> DnsMessage []
-    todo("mdns-nv.mdnsclaim.announcement_of")
+pub @tier(app)
+fn announcement_of(c: MdnsClaim) -> DnsMessage []
+    // Every record with the cache-flush bit, which is what tells the
+    // link to replace what it had rather than hold both answers.
+    let flushed: [DnsRecord] = c.records |> list.map(r => mdnsrec.with_cache_flush(r))
+    mdnsrec.response_message(flushed, [])
 
 // The goodbye message: the same records at a TTL of zero.
-pub fn goodbye_of(c: MdnsClaim) -> DnsMessage []
-    todo("mdns-nv.mdnsclaim.goodbye_of")
+pub @tier(app)
+fn goodbye_of(c: MdnsClaim) -> DnsMessage []
+    let gone: [DnsRecord] = c.records |> list.map(r => mdnsrec.as_goodbye(r))
+    mdnsrec.response_message(gone, [])

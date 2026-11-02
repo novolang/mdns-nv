@@ -1,8 +1,6 @@
 // mdnsquery.nv — the querier: a cache with a lifetime, and the rule
 // that keeps a continuous browse from being a flood.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // `[]` THROUGHOUT, AND THE CLOCK IS AN ARGUMENT.  Same shape as
 // `mdnsclaim`: nothing here waits, and every function that cares what
 // time it is takes `now_ms`.  A cache expiring, a refresh firing and a
@@ -22,8 +20,107 @@
 // it the whole time.  `mdnstime.may_suppress` is that rule and
 // `known_answers` is where it is applied.
 
+use dns_codec
+use mdnsfault
 use mdnsrec
 use mdnstime
+
+// How many refreshes a record gets before it is left to expire: four,
+// at 80, 85, 90 and 95 per cent of its lifetime.
+const MDNS_REFRESH_COUNT = 4
+
+// ── Reading a cache ─────────────────────────────────────────────────
+
+// How many records a cache will really hold.
+@tier(app)
+fn capacity_of(c: MdnsCache) -> Int
+    if c.capacity < 0
+        0
+    else
+        c.capacity
+
+// The entries that have not expired at `now_ms`.
+//
+// Feeding a message and diffing one both start here, so the two agree
+// about what an expired entry is: not there.
+@tier(app)
+fn live_entries(entries: [MdnsEntry], now_ms: Int) -> [MdnsEntry]
+    var out: [MdnsEntry] = []
+    for e in entries
+        if mdnstime.expires_at_ms(e.received_ms, e.ttl_seconds) > now_ms
+            out = list.push(out, e)
+    out
+
+// The index of the entry a record keys to, or -1.
+@tier(app)
+fn entry_index_for(entries: [MdnsEntry], r: DnsRecord) -> Int
+    var found = -1
+    for i in 0..list.len(entries)
+        if found < 0 and mdnsrec.same_key(entries[i].record, r)
+            found = i
+    found
+
+// `entries` without the one at `at`.
+@tier(app)
+fn drop_at(entries: [MdnsEntry], at: Int) -> [MdnsEntry]
+    var out: [MdnsEntry] = []
+    for i in 0..list.len(entries)
+        if i != at
+            out = list.push(out, entries[i])
+    out
+
+// `entries` with the one at `at` replaced by a record that has just
+// arrived, which restarts its lifetime and its refreshes.
+@tier(app)
+fn replace_at(entries: [MdnsEntry], at: Int, r: DnsRecord, now_ms: Int) -> [MdnsEntry]
+    var out: [MdnsEntry] = []
+    for i in 0..list.len(entries)
+        if i == at
+            out = list.push(out, MdnsEntry { record: r, received_ms: now_ms,
+                                             ttl_seconds: r.ttl, refreshes_sent: 0 })
+        else
+            out = list.push(out, entries[i])
+    out
+
+// The index of the entry closest to expiring — the one a full cache
+// lets go of, because it is the one the caller is about to lose anyway.
+//
+// Called only with a non-empty list.
+@tier(app)
+fn soonest_to_expire(entries: [MdnsEntry]) -> Int
+    var best = 0
+    var best_at = mdnstime.expires_at_ms(entries[0].received_ms, entries[0].ttl_seconds)
+    for i in 1..list.len(entries)
+        let at = mdnstime.expires_at_ms(entries[i].received_ms, entries[i].ttl_seconds)
+        if at < best_at
+            best_at = at
+            best = i
+    best
+
+// Whether a record belongs in a cache at all.
+//
+// An OPT record is about the packet it arrived in and not about the
+// link, so caching it would answer a later question with a fact about a
+// message nobody sent any more.
+@tier(app)
+fn is_cacheable(r: DnsRecord) -> Bool
+    match r.data
+        RdataOpt(_) => false
+        _           => true
+
+// Whether a question asks for a record's type.  The ANY type asks for
+// everything, which is what a probe asks.
+@tier(app)
+fn question_matches(q: DnsQuestion, r: DnsRecord) -> Bool
+    let asked = dns_codec.type_code(q.question_type)
+    asked == 255 or asked == dns_codec.type_code(mdnsrec.type_of(r))
+
+// The target of a PTR record, and nothing for any other kind.
+@tier(app)
+fn ptr_target(r: DnsRecord) -> ?DnsName
+    match r.data
+        RdataPtr(target) => Some(target)
+        _                => None
 
 // One record in the cache, with when it arrived.
 pub struct MdnsEntry
@@ -75,39 +172,100 @@ pub enum MdnsChange
 // fn c() -> MdnsCache
 //     mdnsquery.cache(512)
 // ```
-pub fn cache(capacity: Int) -> MdnsCache []
-    todo("mdns-nv.mdnsquery.cache")
+pub @tier(app)
+fn cache(capacity: Int) -> MdnsCache []
+    MdnsCache { entries: [], capacity: capacity }
 
 // Feed a response into the cache.
 //
 // Answers the new cache.  `changes_of` is the companion that says what
 // moved; the two are separate calls so a caller that does not need the
 // deltas does not pay for building them.
-pub fn feed(c: MdnsCache, m: DnsMessage, now_ms: Int) -> MdnsCache []
-    todo("mdns-nv.mdnsquery.feed")
+pub @tier(app)
+fn feed(c: MdnsCache, m: DnsMessage, now_ms: Int) -> MdnsCache []
+    // What has already expired is not in the way of what is arriving,
+    // so a feed at `now_ms` starts from the entries that are still
+    // live — which is what `changes_of` starts from too.
+    var after = live_entries(c.entries, now_ms)
+    let capacity = capacity_of(c)
+    // The answer and additional sections are what a cache takes.  The
+    // AUTHORITY section is a prober's proposal and is not a fact about
+    // the link yet, so it is not cached.
+    for r in list.concat(m.answers, m.additionals)
+        if not is_cacheable(r)
+            continue
+        let at = entry_index_for(after, r)
+        if mdnsrec.is_goodbye(r)
+            // A goodbye at TTL 0 is "delete this", and it is the one
+            // rule a cache cannot implement by waiting.
+            if at >= 0
+                after = drop_at(after, at)
+        else if at >= 0
+            after = replace_at(after, at, r, now_ms)
+        else if capacity > 0
+            if list.len(after) >= capacity
+                after = drop_at(after, soonest_to_expire(after))
+            after = list.push(after, MdnsEntry { record: r, received_ms: now_ms,
+                                                 ttl_seconds: r.ttl, refreshes_sent: 0 })
+    MdnsCache { entries: after, capacity: c.capacity }
 
 // What feeding that message would change.
-pub fn changes_of(c: MdnsCache, m: DnsMessage, now_ms: Int) -> [MdnsChange] []
-    todo("mdns-nv.mdnsquery.changes_of")
+pub @tier(app)
+fn changes_of(c: MdnsCache, m: DnsMessage, now_ms: Int) -> [MdnsChange] []
+    // The same walk `feed` makes, over a copy, reporting what moved.
+    // The copy is what keeps the two in step: a record that arrives
+    // twice in one message is an ADD and then an UPDATE here, exactly as
+    // it is when both are applied.
+    var after = live_entries(c.entries, now_ms)
+    let capacity = capacity_of(c)
+    var out: [MdnsChange] = []
+    for r in list.concat(m.answers, m.additionals)
+        if not is_cacheable(r)
+            continue
+        let at = entry_index_for(after, r)
+        if mdnsrec.is_goodbye(r)
+            if at >= 0
+                out = list.push(out, MdnsChangeRemoved(r))
+                after = drop_at(after, at)
+        else if at >= 0
+            out = list.push(out, MdnsChangeUpdated(r))
+            after = replace_at(after, at, r, now_ms)
+        else if capacity > 0
+            if list.len(after) >= capacity
+                let victim = soonest_to_expire(after)
+                out = list.push(out, MdnsChangeRemoved(after[victim].record))
+                after = drop_at(after, victim)
+            out = list.push(out, MdnsChangeAdded(r))
+            after = list.push(after, MdnsEntry { record: r, received_ms: now_ms,
+                                                 ttl_seconds: r.ttl, refreshes_sent: 0 })
+    out
 
 // Drop every entry whose lifetime has run out.
 //
 // Called by the caller's timer, because a cache that expired entries
 // lazily reports a printer as present right up until somebody asks.
-pub fn expire(c: MdnsCache, now_ms: Int) -> MdnsCache []
-    todo("mdns-nv.mdnsquery.expire")
+pub @tier(app)
+fn expire(c: MdnsCache, now_ms: Int) -> MdnsCache []
+    MdnsCache { entries: live_entries(c.entries, now_ms), capacity: c.capacity }
 
 // Every entry for a name and type.
-pub fn lookup(c: MdnsCache, name: DnsName, kind: DnsType) -> [MdnsEntry] []
-    todo("mdns-nv.mdnsquery.lookup")
+pub @tier(app)
+fn lookup(c: MdnsCache, name: DnsName, kind: DnsType) -> [MdnsEntry] []
+    var out: [MdnsEntry] = []
+    for e in c.entries
+        if dns_codec.name_eq(e.record.name, name) and dns_codec.type_code(mdnsrec.type_of(e.record)) == dns_codec.type_code(kind)
+            out = list.push(out, e)
+    out
 
 // Every entry, for a caller building its own view.
-pub fn entries_of(c: MdnsCache) -> [MdnsEntry] []
-    todo("mdns-nv.mdnsquery.entries_of")
+pub @tier(app)
+fn entries_of(c: MdnsCache) -> [MdnsEntry] []
+    c.entries[:]
 
 // How many entries the cache holds.
-pub fn entry_count(c: MdnsCache) -> Int []
-    todo("mdns-nv.mdnsquery.entry_count")
+pub @tier(app)
+fn entry_count(c: MdnsCache) -> Int []
+    list.len(c.entries)
 
 // The entries that are due a refresh at `now_ms`.
 //
@@ -116,23 +274,51 @@ pub fn entry_count(c: MdnsCache) -> Int []
 // leaves the record to expire — and an entry that expires out of a
 // cache is a printer that vanishes from a list while it is still
 // plugged in.
-pub fn due_for_refresh(c: MdnsCache, now_ms: Int, jitter_percent: Int) -> [MdnsEntry] []
-    todo("mdns-nv.mdnsquery.due_for_refresh")
+pub @tier(app)
+fn due_for_refresh(c: MdnsCache, now_ms: Int, jitter_percent: Int) -> [MdnsEntry] []
+    // Four refreshes per record, at 80, 85, 90 and 95 per cent of its
+    // lifetime; after the fourth there is nothing left to do but let it
+    // expire.
+    var out: [MdnsEntry] = []
+    for e in c.entries
+        if e.refreshes_sent < MDNS_REFRESH_COUNT
+            let at = mdnstime.refresh_at_ms(e.received_ms, e.ttl_seconds, e.refreshes_sent, jitter_percent)
+            if now_ms >= at
+                out = list.push(out, e)
+    out
 
 // Record that a refresh was sent for an entry.
-pub fn refresh_sent(c: MdnsCache, e: MdnsEntry) -> MdnsCache []
-    todo("mdns-nv.mdnsquery.refresh_sent")
+pub @tier(app)
+fn refresh_sent(c: MdnsCache, e: MdnsEntry) -> MdnsCache []
+    // The entry is found by its key AND the instant it arrived: a
+    // refresh is sent for the entry the caller was handed, and an entry
+    // replaced since then is not it.
+    var out: [MdnsEntry] = []
+    for entry in c.entries
+        if mdnsrec.same_key(entry.record, e.record) and entry.received_ms == e.received_ms
+            out = list.push(out, MdnsEntry { record: entry.record, received_ms: entry.received_ms,
+                                             ttl_seconds: entry.ttl_seconds,
+                                             refreshes_sent: entry.refreshes_sent + 1 })
+        else
+            out = list.push(out, entry)
+    MdnsCache { entries: out, capacity: c.capacity }
 
 // A continuous query for a name and type.
 //
 // The first query goes out immediately; the interval starts at one
 // second and doubles to an hour.
-pub fn browse(name: DnsName, kind: DnsType, now_ms: Int) -> MdnsBrowse []
-    todo("mdns-nv.mdnsquery.browse")
+pub @tier(app)
+fn browse(name: DnsName, kind: DnsType, now_ms: Int) -> MdnsBrowse []
+    MdnsBrowse { question: DnsQuestion { name: name, question_type: kind,
+                                         question_class: DnsClassInternet },
+                 // The first query is due the moment the browse starts.
+                 next_at_ms: now_ms,
+                 interval_ms: mdnstime.MDNS_QUERY_FIRST_MS }
 
 // Whether a browse is due at `now_ms`.
-pub fn browse_due(b: MdnsBrowse, now_ms: Int) -> Bool []
-    todo("mdns-nv.mdnsquery.browse_due")
+pub @tier(app)
+fn browse_due(b: MdnsBrowse, now_ms: Int) -> Bool []
+    now_ms >= b.next_at_ms
 
 // The message a browse sends, with its known answers attached.
 //
@@ -142,12 +328,15 @@ pub fn browse_due(b: MdnsBrowse, now_ms: Int) -> Bool []
 // fn q(b: MdnsBrowse, c: MdnsCache, now: Int) -> DnsMessage
 //     mdnsquery.browse_message(b, c, now)
 // ```
-pub fn browse_message(b: MdnsBrowse, c: MdnsCache, now_ms: Int) -> DnsMessage []
-    todo("mdns-nv.mdnsquery.browse_message")
+pub @tier(app)
+fn browse_message(b: MdnsBrowse, c: MdnsCache, now_ms: Int) -> DnsMessage []
+    mdnsrec.query_message([b.question], known_answers(c, b.question, now_ms))
 
 // Record that a browse's query was sent, doubling the interval.
-pub fn browse_sent(b: MdnsBrowse, now_ms: Int) -> MdnsBrowse []
-    todo("mdns-nv.mdnsquery.browse_sent")
+pub @tier(app)
+fn browse_sent(b: MdnsBrowse, now_ms: Int) -> MdnsBrowse []
+    MdnsBrowse { question: b.question, next_at_ms: now_ms + b.interval_ms,
+                 interval_ms: mdnstime.next_query_ms(b.interval_ms) }
 
 // The known answers a query may carry for a question.
 //
@@ -156,8 +345,19 @@ pub fn browse_sent(b: MdnsBrowse, now_ms: Int) -> MdnsBrowse []
 // what is left — see the module comment for why the half is not
 // optional, and `mdnsrec.query_message` for the fact that a query with
 // answers in it is a normal query and not a malformed one.
-pub fn known_answers(c: MdnsCache, q: DnsQuestion, now_ms: Int) -> [DnsRecord] []
-    todo("mdns-nv.mdnsquery.known_answers")
+pub @tier(app)
+fn known_answers(c: MdnsCache, q: DnsQuestion, now_ms: Int) -> [DnsRecord] []
+    var out: [DnsRecord] = []
+    for e in c.entries
+        if dns_codec.name_eq(e.record.name, q.name) and question_matches(q, e.record)
+            if mdnstime.may_suppress(e.received_ms, e.ttl_seconds, now_ms)
+                // The TTL that goes out is what is LEFT of the lifetime
+                // and not the lifetime the record arrived with.
+                let left = mdnstime.remaining_ttl(e.received_ms, e.ttl_seconds, now_ms)
+                out = list.push(out, DnsRecord { name: e.record.name,
+                                                 record_class: e.record.record_class,
+                                                 ttl: left, data: e.record.data })
+    out
 
 // Whether a query's known answers already cover this record.
 //
@@ -166,16 +366,29 @@ pub fn known_answers(c: MdnsCache, q: DnsQuestion, now_ms: Int) -> [DnsRecord] [
 // query carries the same record with a remaining lifetime at least half
 // of what this responder would send.  "At least half" and not "equal",
 // because the querier's copy is always a little older.
-pub fn is_known(query: DnsMessage, r: DnsRecord) -> Bool []
-    todo("mdns-nv.mdnsquery.is_known")
+pub @tier(app)
+fn is_known(query: DnsMessage, r: DnsRecord) -> Bool []
+    var out = false
+    for answer in query.answers
+        // "At least half" and not "equal": the querier's copy is always
+        // a little older than the record this responder is holding.
+        if mdnsrec.same_key(answer, r) and answer.ttl * 2 >= r.ttl
+            out = true
+    out
 
 // The instances a cache has seen for a service.
 //
 // The one convenience over `lookup` this module has, because reading a
 // browse result means joining PTR to SRV to TXT to A by name, which is
 // four lookups and a join every caller would otherwise write.
-pub fn instances_of(c: MdnsCache, service: DnsName) -> [DnsName] []
-    todo("mdns-nv.mdnsquery.instances_of")
+pub @tier(app)
+fn instances_of(c: MdnsCache, service: DnsName) -> [DnsName] []
+    var out: [DnsName] = []
+    for e in c.entries
+        if dns_codec.name_eq(e.record.name, service)
+            if let Some(target) = ptr_target(e.record)
+                out = list.push(out, target)
+    out
 
 // Whether a response should be accepted at all.
 //
@@ -183,5 +396,14 @@ pub fn instances_of(c: MdnsCache, service: DnsName) -> [DnsName] []
 // 255 — RFC 6762 § 11.  The TTL is an argument because it is the
 // socket's to read and this module has none; `mdnssock` supplies it and
 // `MdnsFaultNotLinkLocal` is what a caller reports.
-pub fn accept_response(ip_ttl: Int, from_link_local: Bool) -> ?MdnsFault []
-    todo("mdns-nv.mdnsquery.accept_response")
+pub @tier(app)
+fn accept_response(ip_ttl: Int, from_link_local: Bool) -> ?MdnsFault []
+    // § 11's two checks, and they are separate because a source
+    // address and a TTL are read in different places: the caller that
+    // has only the socket knows the address, and only a packet-level
+    // receive gives the IP TTL.
+    if not from_link_local
+        return Some(MdnsFaultNotLinkLocal("an address outside the link's subnet"))
+    if ip_ttl != mdnstime.MDNS_IP_TTL
+        return Some(MdnsFaultNotLinkLocal("ip ttl " + str.from_int(ip_ttl) + ", not 255"))
+    None

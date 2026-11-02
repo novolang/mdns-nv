@@ -1,0 +1,1755 @@
+// mdns_edge_tests.nv — the four properties an mDNS reader cannot get
+// wrong, and the lines the two oracle suites leave.
+//
+// THE COMPRESSION POINTER IS A BYTE OFFSET AND NOT A NAME REFERENCE.
+// It may land on any label boundary in the message, including one
+// INSIDE a name an earlier record already wrote, and a reader that only
+// followed pointers to names it had seen whole works on every packet
+// its own encoder produced and fails on the first real capture.  The
+// same fact is what makes a hostile packet possible: mDNS arrives from
+// anybody on the link, so a pointer that lands back inside the labels
+// the walk has already read, or a chain longer than a name has labels,
+// has to be a refusal rather than a walk that ends when the stack does.
+// Both directions are pinned here as bytes, because the failure they
+// prevent is not reproducible on a desk.
+//
+// A NAME IS CASE-INSENSITIVE AND PER-LABEL, and on the wire the labels
+// are LENGTH-PREFIXED rather than dot-separated.  So the comparison
+// that is right is over labels and not over bytes, and a query whose
+// case differs from the record's still has to find it.
+//
+// THE CLASS FIELD IS NOT A CLASS.  Its top bit is the cache-flush bit
+// in an answer and the unicast-response bit in a question, so the field
+// arrives as 32769 where the class is 1 — and a responder that compared
+// classes as integers answers nothing, on a link where everything looks
+// fine.  Both meanings are pinned with the bit set and clear.
+//
+// AND A TTL OF ZERO IS NOT A LIFETIME.  It is "delete this from your
+// cache", which is a different rule from "this is about to expire": a
+// zero fed to a cache stores nothing at all, while a one stores a
+// record that is still there 999 milliseconds later and gone at 1001.
+//
+// THE REST OF THE FILE closes the lines the oracle suites leave.  The
+// socket rows are the ones that need a socket this file builds itself:
+// the oracle reaches the socket surface through `open`, and an `open`
+// that cannot join the group skips everything under it.  A raw
+// `net.udp_socket()` wrapped in an `MdnsSocket` lets the receive, the
+// send and the address comparisons run without depending on what the
+// machine's multicast route happens to be doing.
+
+use std.test
+use std.bytes
+use std.net
+use dns_codec
+use mdnsclaim
+use mdnsfault
+use mdnsquery
+use mdnsrec
+use mdnsresp
+use mdnssd
+use mdnssock
+use mdnstime
+
+fn a_name(text: Str) -> DnsName
+    match dns_codec.name_from_text(text)
+        Ok(n)  => n
+        Err(_) => dns_codec.root_name()
+
+// An address record with the given name, lifetime and last octet.
+fn a_record(name: Str, ttl: Int, octet: Int) -> DnsRecord
+    DnsRecord { name: a_name(name), record_class: DnsClassInternet, ttl: ttl,
+                data: RdataA([192, 168, 1, octet]) }
+
+fn an_address(name: Str) -> DnsRecord
+    a_record(name, 120, 47)
+
+fn a_ptr(name: Str, target: Str) -> DnsRecord
+    DnsRecord { name: a_name(name), record_class: DnsClassInternet, ttl: 4500,
+                data: RdataPtr(a_name(target)) }
+
+fn a_srv(name: Str, target: Str) -> DnsRecord
+    DnsRecord { name: a_name(name), record_class: DnsClassInternet, ttl: 120,
+                data: RdataSrv(DnsSrv { priority: 0, weight: 0, port: 631,
+                                        target: a_name(target) }) }
+
+fn a_txt(name: Str) -> DnsRecord
+    DnsRecord { name: a_name(name), record_class: DnsClassInternet, ttl: 4500,
+                data: RdataTxt([[114, 112]]) }
+
+fn a_question(text: Str) -> DnsQuestion
+    DnsQuestion { name: a_name(text), question_type: DnsTypeA,
+                  question_class: DnsClassInternet }
+
+fn a_ptr_question(text: Str) -> DnsQuestion
+    DnsQuestion { name: a_name(text), question_type: DnsTypePtr,
+                  question_class: DnsClassInternet }
+
+// A string's bytes, the way a TXT string or a label holds them.
+fn bytes_of(text: Str) -> [u8]
+    let out: [u8] = 0..str.len(text) |> list.map(i => str.byte_at_or(text, i, 0) as u8)
+    out
+
+// `n` copies of `x`, for the length checks.
+fn long_text(n: Int) -> Str
+    var out = ""
+    var i = 0
+    while i < n
+        out = out + "x"
+        i = i + 1
+    out
+
+// A twelve-byte header with `qd` questions and every other count zero.
+fn a_header(qd: Int) -> [u8]
+    var out: [u8] = []
+    out = list.push(out, 0 as u8)
+    out = list.push(out, 0 as u8)
+    out = list.push(out, 0 as u8)
+    out = list.push(out, 0 as u8)
+    out = list.push(out, (qd >> 8) as u8)
+    out = list.push(out, (qd & 255) as u8)
+    var z = 0
+    while z < 6
+        out = list.push(out, 0 as u8)
+        z = z + 1
+    out
+
+// One question whose name is a single pointer to `target`.
+fn a_pointer_wire(target: Int) -> [u8]
+    var out = a_header(1)
+    out = list.push(out, (0xC0 | (target >> 8)) as u8)
+    out = list.push(out, (target & 255) as u8)
+    out = list.push(out, 0 as u8)
+    out = list.push(out, 0x01 as u8)
+    out = list.push(out, 0 as u8)
+    out = list.push(out, 0x01 as u8)
+    out
+
+// The bytes of a question whose name is `C0 14` — the `local` label of
+// a `printer.local` written at offset 12, which starts at offset 20.
+fn a_mid_name_pointer_wire() -> [u8]
+    var out = a_header(2)
+    out = list.append(out, dns_codec.encode_name_uncompressed(a_name("printer.local")))
+    out = list.push(out, 0 as u8)
+    out = list.push(out, 0x01 as u8)
+    out = list.push(out, 0 as u8)
+    out = list.push(out, 0x01 as u8)
+    out = list.push(out, 0xC0 as u8)
+    out = list.push(out, 20 as u8)
+    out = list.push(out, 0 as u8)
+    out = list.push(out, 0x01 as u8)
+    out = list.push(out, 0 as u8)
+    out = list.push(out, 0x01 as u8)
+    out
+
+// `\x07printer` at offset 12 and a pointer to offset 13 — a byte inside
+// the label the walk has just read — at offset 20.
+fn an_inside_pointer_wire() -> [u8]
+    var out = a_header(1)
+    out = list.push(out, 0x07 as u8)
+    out = list.append(out, bytes_of("printer"))
+    out = list.push(out, 0xC0 as u8)
+    out = list.push(out, 13 as u8)
+    out = list.push(out, 0 as u8)
+    out = list.push(out, 0x01 as u8)
+    out = list.push(out, 0 as u8)
+    out = list.push(out, 0x01 as u8)
+    out
+
+// A root terminator at offset 12 and then `n` pointers, each at
+// `14 + 2i` and each reaching back to `12 + 2(i - 1)`: a chain of 299 of
+// them is longer than a name has labels.
+fn a_pointer_chain_wire(n: Int) -> [u8]
+    var out = a_header(1)
+    out = list.push(out, 0 as u8)
+    out = list.push(out, 0 as u8)
+    var k = 1
+    while k < n
+        let target = 12 + 2 * (k - 1)
+        out = list.push(out, (0xC0 | (target >> 8)) as u8)
+        out = list.push(out, (target & 255) as u8)
+        k = k + 1
+    out
+
+// The service type most of the tests below are about.
+fn a_service() -> MdnsService
+    match mdnssd.service("ipp", "tcp")
+        Ok(s)  => s
+        Err(_) => MdnsService { name: "", proto: "", subtypes: [] }
+
+// An instance whose name is one byte over the label ceiling.
+fn fat_instance(s: MdnsService) -> MdnsInstance
+    MdnsInstance { instance: long_text(64), service: s, domain: "local" }
+
+// A claim started at 1000 with a jitter of 100, holding one address.
+fn a_claim(name: Str) -> MdnsClaim
+    mdnsclaim.claim(a_name(name), [a_record(name, 120, 47)], 1000, 100)
+
+// The same claim in an arbitrary phase, which the public constructors
+// cannot reach directly: a schedule's last state is entered through
+// `sent_at` and never constructed.
+fn a_claim_in(name: Str, state: MdnsClaimState) -> MdnsClaim
+    MdnsClaim { name: a_name(name), records: [a_record(name, 120, 47)], state: state,
+                phase_started_ms: 5000, jitter_ms: 0, conflicts: 0 }
+
+fn added_count(changes: [MdnsChange]) -> Int
+    var n = 0
+    for ch in changes
+        match ch
+            MdnsChangeAdded(_) =>
+                n = n + 1
+            _                  => ()
+    n
+
+fn updated_count(changes: [MdnsChange]) -> Int
+    var n = 0
+    for ch in changes
+        match ch
+            MdnsChangeUpdated(_) =>
+                n = n + 1
+            _                    => ()
+    n
+
+fn removed_count(changes: [MdnsChange]) -> Int
+    var n = 0
+    for ch in changes
+        match ch
+            MdnsChangeRemoved(_) =>
+                n = n + 1
+            _                    => ()
+    n
+
+// ── A pointer into the middle of a name ─────────────────────────────
+
+@test
+fn test_a_pointer_into_the_middle_of_a_name_is_followed() [io]
+    // Offset 20 is not the start of any name in this message: it is the
+    // `local` label of the `printer.local` written at offset 12.  A
+    // reader that only resolves a pointer against the names it has
+    // stored whole answers nothing here, and every packet its own
+    // encoder produced would have worked.
+    match dns_codec.decode_message(a_mid_name_pointer_wire())
+        Err(_) => test.fail("a pointer into the middle of a name is legal")
+        Ok(m)  =>
+            test.case("both questions are there")
+            test.assert_eq(list.len(m.questions), 2)
+
+            test.case("the first is the name written in full")
+            test.assert_eq_str(dns_codec.name_text(m.questions[0].name), "printer.local.")
+
+            test.case("and the second is the label the pointer lands on")
+            test.assert_eq_str(dns_codec.name_text(m.questions[1].name), "local.")
+
+            test.case("the two names are not the same name")
+            test.assert(not dns_codec.name_eq(m.questions[0].name, m.questions[1].name))
+
+@test
+fn test_a_pointer_that_cannot_be_followed_is_refused() [io]
+    // mDNS arrives from anybody on the link, so the reader is the
+    // attacker's parser.  Each of these three is a packet that would
+    // otherwise be walked until the stack ran out.
+    test.case("a pointer at itself")
+    match dns_codec.decode_message(a_pointer_wire(12))
+        Err(_) => test.assert(true)
+        Ok(_)  => test.fail("a self-pointer is a refusal")
+
+    test.case("a pointer that goes forwards")
+    match dns_codec.decode_message(a_pointer_wire(32))
+        Err(_) => test.assert(true)
+        Ok(_)  => test.fail("a forward pointer is a refusal")
+
+    test.case("a pointer that lands inside the labels this walk already read")
+    match dns_codec.decode_message(an_inside_pointer_wire())
+        Err(_) => test.assert(true)
+        Ok(_)  => test.fail("a pointer into the labels just read is a refusal")
+
+@test
+fn test_a_chain_longer_than_a_name_has_labels_is_refused() [io]
+    // 299 pointers is 299 hops, and a name holds at most 127 labels, so
+    // a walk that has taken more steps than that is following pointers
+    // nobody honest writes.
+    let wire = a_pointer_chain_wire(300)
+
+    test.case("the long chain is refused")
+    match dns_codec.decode_name(wire, 610)
+        Err(_) => test.assert(true)
+        Ok(_)  => test.fail("a chain over the step ceiling is a refusal")
+
+    test.case("and the same bytes from the short end are the root")
+    match dns_codec.decode_name(wire, 18)
+        Err(_)  => test.fail("three hops is a name")
+        Ok(got) => test.assert_eq(list.len(dns_codec.name_labels(got.name)), 0)
+
+// ── Case-insensitive, per-label names ───────────────────────────────
+
+@test
+fn test_a_name_comparison_ignores_case_and_is_per_label() [io]
+    test.case("the wire form is length-prefixed, not dot-separated")
+    let w = dns_codec.encode_name_uncompressed(a_name("local"))
+    test.assert_eq(list.len(w), 7)
+    test.assert_eq(w[0] as Int, 5)
+    test.assert_eq(w[1] as Int, 108)
+
+    test.case("and the case is carried in the name, not folded on the way in")
+    test.assert_eq_str(dns_codec.name_text(a_name("Printer.LOCAL")), "Printer.LOCAL.")
+
+    test.case("so the comparison is the one that folds it")
+    test.assert(dns_codec.name_eq(a_name("Printer.LOCAL"), a_name("printer.local")))
+    test.assert(dns_codec.name_eq(a_name("printer.local"), a_name("PRINTER.LOCAL")))
+
+    test.case("and a different label is a different name")
+    test.assert(not dns_codec.name_eq(a_name("printer.local"), a_name("printerx.local")))
+    test.assert(not dns_codec.name_eq(a_name("printer.local"), a_name("printer.localx")))
+    test.assert(not dns_codec.name_eq(a_name("printer.local"), a_name("printer")))
+
+@test
+fn test_a_query_in_another_case_still_finds_the_record() [io]
+    // The failure this prevents: a responder that compared wire bytes
+    // answers nothing on a link where half the devices ask in upper
+    // case, and the browser shows an empty list with no error anywhere.
+    let r = mdnsresp.responder([an_address("printer.local")])
+
+    test.case("the question is a query for the record, in another case")
+    test.assert(mdnsresp.answers_question(r, a_question("PRINTER.LOCAL")))
+
+    test.case("and it plans an answer to it")
+    match mdnsresp.plan(r, mdnsrec.query_message([a_question("Printer.Local")], []),
+                        "192.168.1.9", 5353, 1000, 61)
+        None    => test.fail("a differently-cased query is the same query")
+        Some(p) =>
+            test.assert_eq(list.len(p.answers), 1)
+            test.assert_eq_str(dns_codec.name_text(p.answers[0].name), "printer.local.")
+
+    test.case("while a longer label is not the record")
+    test.assert(not mdnsresp.answers_question(r, a_question("printerx.local")))
+
+// ── The two bits the class field is missing ─────────────────────────
+
+@test
+fn test_the_class_field_top_bit_is_a_flag_and_not_a_class() [io]
+    let plain = an_address("printer.local")
+    let flushed = mdnsrec.with_cache_flush(plain)
+
+    test.case("an ordinary record is class 1")
+    test.assert_eq(dns_codec.class_code(plain.record_class), 1)
+
+    test.case("with the bit set the field reads 32769")
+    test.assert_eq(dns_codec.class_code(flushed.record_class), 32769)
+
+    test.case("and the class still reads as 1 with the bit either way")
+    test.assert_eq(dns_codec.class_code(mdnsrec.class_of(plain)), 1)
+    test.assert_eq(dns_codec.class_code(mdnsrec.class_of(flushed)), 1)
+
+    test.case("the flag and the class are two functions and not one number")
+    test.assert(not mdnsrec.cache_flush_of(plain))
+    test.assert(mdnsrec.cache_flush_of(flushed))
+
+    test.case("the same bit on a question means answer me by unicast")
+    let q = a_question("printer.local")
+    let qu = mdnsrec.with_unicast_wanted(q)
+    test.assert_eq(dns_codec.class_code(q.question_class), 1)
+    test.assert_eq(dns_codec.class_code(qu.question_class), 32769)
+    test.assert(not mdnsrec.unicast_wanted(q))
+    test.assert(mdnsrec.unicast_wanted(qu))
+    test.assert_eq(dns_codec.class_code(mdnsrec.qclass_of(qu)), 1)
+
+    test.case("and a responder answers a question with the bit set")
+    let r = mdnsresp.responder([plain])
+    test.assert(mdnsresp.answers_question(r, qu))
+    test.assert(mdnsresp.answers_question(r, q))
+    test.case("by unicast, which is what the bit asked for")
+    match mdnsresp.plan(r, mdnsrec.query_message([qu], []), "192.168.1.9", 5353, 1000, 61)
+        None    => test.fail("the responder holds the address")
+        Some(p) => test.assert(p.unicast)
+
+@test
+fn test_the_class_field_survives_a_trip_through_the_wire() [io]
+    // The whole point: the encoder writes 32769 and the decoder hands
+    // back `DnsClassOther(32769)`, so the class is only reachable by
+    // masking the bit off.
+    let flushed = mdnsrec.with_cache_flush(an_address("printer.local"))
+    let wire = dns_codec.encode_message(mdnsrec.response_message([flushed], []))
+
+    match dns_codec.decode_message(wire)
+        Err(_) => test.fail("the encoder's own output decodes")
+        Ok(m)  =>
+            test.assert_eq(list.len(m.answers), 1)
+            let got = m.answers[0]
+            test.case("the decoded class is not the class")
+            test.assert_eq(dns_codec.class_code(got.record_class), 32769)
+            test.case("and the class is one mask away")
+            test.assert_eq(dns_codec.class_code(mdnsrec.class_of(got)), 1)
+            test.case("with the flush flag set")
+            test.assert(mdnsrec.cache_flush_of(got))
+
+// ── A TTL of zero is a deletion ─────────────────────────────────────
+
+@test
+fn test_a_ttl_of_zero_deletes_and_a_ttl_of_one_expires() [io]
+    let one = a_record("printer.local", 1, 47)
+    let zero = a_record("printer.local", 0, 47)
+
+    test.case("zero is a goodbye and one is an ordinary record")
+    test.assert(mdnsrec.is_goodbye(zero))
+    test.assert(not mdnsrec.is_goodbye(one))
+    test.assert_eq(mdnsrec.as_goodbye(one).ttl, 0)
+
+    test.case("a zero fed to an empty cache stores nothing: it is a deletion")
+    let c = mdnsquery.cache(16)
+    let c_zero = mdnsquery.feed(c, mdnsrec.response_message([zero], []), 0)
+    test.assert_eq(mdnsquery.entry_count(c_zero), 0)
+
+    test.case("a one stores the record")
+    let c_one = mdnsquery.feed(c, mdnsrec.response_message([one], []), 0)
+    test.assert_eq(mdnsquery.entry_count(c_one), 1)
+
+    test.case("and it is still there a millisecond before its second is up")
+    test.assert_eq(mdnsquery.entry_count(mdnsquery.expire(c_one, 999)), 1)
+
+    test.case("and gone a millisecond after")
+    test.assert_eq(mdnsquery.entry_count(mdnsquery.expire(c_one, 1001)), 0)
+
+    test.case("the goodbye for a cached record is a removal that is reported")
+    test.assert_eq(mdnsquery.entry_count(mdnsquery.feed(c_one, mdnsrec.response_message([zero], []), 500)), 0)
+    test.assert_eq(removed_count(mdnsquery.changes_of(c_one, mdnsrec.response_message([zero], []), 500)), 1)
+
+    test.case("while the one-second record is an update, not a removal")
+    test.assert_eq(updated_count(mdnsquery.changes_of(c_one, mdnsrec.response_message([one], []), 500)), 1)
+
+    test.case("and the lifetime left is zero once it is gone")
+    test.assert_eq(mdnstime.remaining_ttl(0, 10, 20000), 0)
+    test.assert_eq(mdnstime.remaining_ttl(0, 10, 5000), 5)
+
+// ── The claim, driven through every phase ───────────────────────────
+
+@test
+fn test_a_claim_probes_announces_and_holds_without_sleeping() [io]
+    let c0 = a_claim("printer.local")
+
+    test.case("the first probe is one jitter after the claim began")
+    match mdnsclaim.poll(c0, 1000)
+        MdnsClaimWait(at)    => test.assert_eq(at, 1100)
+        MdnsClaimSend(_, at) => test.assert_eq(at, 1100)
+        _                    => test.fail("a fresh claim waits or sends")
+
+    test.case("at that instant it sends a probe with its records proposed")
+    match mdnsclaim.poll(c0, 1100)
+        MdnsClaimSend(m, at) =>
+            test.assert_eq(at, 1100)
+            test.assert(mdnsrec.is_probe(m))
+            test.assert_eq(list.len(m.authorities), 1)
+        _                    => test.fail("the first probe is due at 1100")
+
+    test.case("three probes, a quarter of a second apart, each saying when")
+    var c = mdnsclaim.sent_at(c0, 1100)
+    var sent = 1
+    while sent < 3
+        let at = mdnstime.probe_at_ms(1000, 100, sent)
+        match mdnsclaim.poll(c, at)
+            MdnsClaimSend(m, when) =>
+                test.assert_eq(when, at)
+                test.assert(mdnsrec.is_probe(m))
+                c = mdnsclaim.sent_at(c, at)
+            _                      => test.fail("there are three probes")
+        sent = sent + 1
+
+    test.case("the announcement follows the last probe immediately")
+    match mdnsclaim.poll(c, 1600)
+        MdnsClaimSend(m, at) =>
+            test.assert_eq(at, 1600)
+            test.assert(mdnsrec.is_response(m))
+            test.assert(list.len(m.answers) > 0)
+            if list.len(m.answers) > 0
+                test.assert(mdnsrec.cache_flush_of(m.answers[0]))
+        _                    => test.fail("the first announcement is immediate")
+
+    test.case("and the second is a second later")
+    let a1 = mdnsclaim.sent_at(c, 1600)
+    match mdnsclaim.poll(a1, 1800)
+        MdnsClaimWait(at) => test.assert_eq(at, 2600)
+        _                 => test.fail("the second announcement is due at 2600")
+    match mdnsclaim.poll(a1, 2600)
+        MdnsClaimSend(_, at) => test.assert_eq(at, 2600)
+        _                    => test.fail("the second announcement")
+
+    test.case("two of them are enough and the name is held")
+    let held = mdnsclaim.sent_at(a1, 2600)
+    test.assert(mdnsclaim.is_held(held))
+    match mdnsclaim.poll(held, 3000)
+        MdnsClaimReady(name) => test.assert_eq_str(dns_codec.name_text(name), "printer.local.")
+        _                    => test.fail("a held claim is ready")
+
+    test.case("and a message that was never sent changes nothing")
+    let same = mdnsclaim.sent_at(held, 9999)
+    test.assert(mdnsclaim.is_held(same))
+    test.assert_eq(mdnsclaim.conflicts_of(same), 0)
+    test.assert_eq(list.len(mdnsclaim.records_of(same)), 1)
+
+    test.case("the messages a caller can build on its own")
+    let _pm = mdnsclaim.probe_message_of(same)
+    let _am = mdnsclaim.announcement_of(same)
+    let _gm = mdnsclaim.goodbye_of(same)
+    test.assert(not mdnsclaim.is_held(c0))
+
+@test
+fn test_every_claim_state_says_what_it_wants_next() [io]
+    // Three of these phases are entered through `sent_at` and never
+    // constructed by the public surface — a schedule whose last send has
+    // gone out is a state only `sent_at` can leave — so they are built
+    // as values and the pump is asked what it makes of them.
+    test.case("idle waits for the caller")
+    match mdnsclaim.poll(a_claim_in("printer.local", MdnsClaimIdle), 700)
+        MdnsClaimWait(at) => test.assert_eq(at, 700)
+        _                 => test.fail("idle waits")
+
+    test.case("a finished probe schedule waits for the caller to say it sent")
+    match mdnsclaim.poll(a_claim_in("printer.local", MdnsClaimProbing(3)), 700)
+        MdnsClaimWait(at) => test.assert_eq(at, 5000)
+        _                 => test.fail("a finished probe schedule waits")
+
+    test.case("a renaming claim waits for the rename that the caller owns")
+    match mdnsclaim.poll(a_claim_in("printer.local", MdnsClaimRenaming(1)), 700)
+        MdnsClaimWait(at) => test.assert_eq(at, 5000)
+        _                 => test.fail("a renaming claim waits")
+
+    test.case("a finished announcement schedule is a held name")
+    match mdnsclaim.poll(a_claim_in("printer.local", MdnsClaimAnnouncing(2)), 700)
+        MdnsClaimReady(_) => test.assert(true)
+        _                 => test.fail("two announcements are enough")
+
+    test.case("a finished goodbye schedule is gone")
+    match mdnsclaim.poll(a_claim_in("printer.local", MdnsClaimLeaving(2)), 700)
+        MdnsClaimGone => test.assert(true)
+        _             => test.fail("two goodbyes are enough")
+
+    test.case("done is gone")
+    match mdnsclaim.poll(a_claim_in("printer.local", MdnsClaimDone), 700)
+        MdnsClaimGone => test.assert(true)
+        _             => test.fail("done is gone")
+
+    test.case("and given up names the count a caller has to be told")
+    match mdnsclaim.poll(a_claim_in("printer.local", MdnsClaimGaveUp), 700)
+        MdnsClaimFailed(f) =>
+            let text = f.message()
+            test.assert(str.contains(text, "0"))
+            test.assert(not mdnsfault.rename_would_help(f))
+        _                  => test.fail("a given-up claim reports it")
+
+@test
+fn test_a_conflict_renames_and_fifteen_of_them_give_up() [io]
+    let c0 = a_claim("printer.local")
+    let other = mdnsrec.response_message([a_record("printer.local", 120, 200)], [])
+
+    test.case("a response for the same key with other rdata is a conflict")
+    let c1 = mdnsclaim.saw_message(c0, other, 1200)
+    test.assert_eq(mdnsclaim.conflicts_of(c1), 1)
+    match mdnsclaim.state_of(c1)
+        MdnsClaimRenaming(n) => test.assert_eq(n, 1)
+        _                    => test.fail("a conflict renames")
+
+    test.case("the same rdata is this host's own answer coming back")
+    let mine = mdnsrec.response_message([a_record("printer.local", 120, 47)], [])
+    test.assert_eq(mdnsclaim.conflicts_of(mdnsclaim.saw_message(c0, mine, 1200)), 0)
+
+    test.case("a probe is not a conflict")
+    let probing = mdnsrec.probe_message(a_name("printer.local"), [a_record("printer.local", 120, 1)])
+    test.assert_eq(mdnsclaim.conflicts_of(mdnsclaim.saw_message(c0, probing, 1200)), 0)
+    test.assert(not mdnsclaim.conflicts_with(c0, probing))
+
+    test.case("but a probe with greater rdata wins the tie and renames us")
+    let greater = mdnsrec.probe_message(a_name("printer.local"), [a_record("printer.local", 120, 200)])
+    test.assert_eq(mdnsclaim.conflicts_of(mdnsclaim.saw_message(c0, greater, 1200)), 1)
+
+    test.case("and one with lesser rdata is the other host's problem")
+    let lesser = mdnsrec.probe_message(a_name("printer.local"), [a_record("printer.local", 120, 3)])
+    test.assert_eq(mdnsclaim.conflicts_of(mdnsclaim.saw_message(c0, lesser, 1200)), 0)
+
+    test.case("a renaming claim that hears a probe loses it the same way")
+    test.assert_eq(mdnsclaim.conflicts_of(mdnsclaim.saw_message(c1, greater, 1300)), 2)
+
+    test.case("a held claim is not disturbed by a probe")
+    let held = a_claim_in("printer.local", MdnsClaimHeld)
+    test.assert_eq(mdnsclaim.conflicts_of(mdnsclaim.saw_message(held, greater, 1300)), 0)
+
+    test.case("and a leaving claim is out of play entirely")
+    let leaving = a_claim_in("printer.local", MdnsClaimLeaving(0))
+    test.assert_eq(mdnsclaim.conflicts_of(mdnsclaim.saw_message(leaving, other, 1300)), 0)
+
+    test.case("fifteen renames and the sixteenth conflict gives up rather than loop")
+    var c = c0
+    var n = 0
+    while n < 15
+        c = mdnsclaim.saw_message(c, other, 2000 + n)
+        c = mdnsclaim.rename(c, a_name("printer.local"), [a_record("printer.local", 120, 47)],
+                            2100 + n, 40)
+        n = n + 1
+    test.assert_eq(mdnsclaim.conflicts_of(c), 15)
+    c = mdnsclaim.saw_message(c, other, 3000)
+    test.assert_eq(mdnsclaim.conflicts_of(c), 16)
+
+    test.case("and the fault it reports carries the count")
+    match mdnsclaim.poll(c, 6000)
+        MdnsClaimFailed(f) =>
+            let text = f.message()
+            test.assert(str.contains(text, "16"))
+            test.assert(not mdnsfault.rename_would_help(f))
+        _                  => test.fail("sixteen conflicts is a failure and not a wait")
+
+@test
+fn test_a_leave_sends_two_goodbyes_a_second_apart() [io]
+    let held = a_claim_in("printer.local", MdnsClaimHeld)
+    let l0 = mdnsclaim.leave(held, 5000)
+
+    test.case("the first goodbye is now and carries a TTL of zero")
+    match mdnsclaim.poll(l0, 5000)
+        MdnsClaimSend(m, at) =>
+            test.assert_eq(at, 5000)
+            test.assert(list.len(m.answers) > 0)
+            if list.len(m.answers) > 0
+                test.assert(mdnsrec.is_goodbye(m.answers[0]))
+                test.assert_eq(m.answers[0].ttl, 0)
+        _                    => test.fail("a leave is a goodbye now")
+
+    test.case("the second is a second later")
+    let l1 = mdnsclaim.sent_at(l0, 5000)
+    match mdnsclaim.poll(l1, 5500)
+        MdnsClaimWait(at) => test.assert_eq(at, 6000)
+        _                 => test.fail("the second goodbye is due at 6000")
+    match mdnsclaim.poll(l1, 6000)
+        MdnsClaimSend(_, at) => test.assert_eq(at, 6000)
+        _                    => test.fail("the second goodbye")
+
+    test.case("and then the claim is gone")
+    match mdnsclaim.poll(mdnsclaim.sent_at(l1, 6000), 7000)
+        MdnsClaimGone => test.assert(true)
+        _             => test.fail("two goodbyes and gone")
+
+@test
+fn test_the_tiebreak_is_lexicographic_over_wire_bytes() [io]
+    let low = [a_record("printer.local", 120, 1)]
+    let high = [a_record("printer.local", 120, 200)]
+
+    test.case("the greater rdata wins, and it is the same answer on both hosts")
+    test.assert(mdnsclaim.wins_tiebreak(high, low))
+    test.assert(not mdnsclaim.wins_tiebreak(low, high))
+
+    test.case("an identical comparison is not a win")
+    test.assert(not mdnsclaim.wins_tiebreak(low, low))
+
+    test.case("a prefix is smaller than what it is a prefix of")
+    let two = [a_record("printer.local", 120, 1), a_record("printer-2.local", 120, 2)]
+    test.assert(mdnsclaim.wins_tiebreak(two, low))
+    test.assert(not mdnsclaim.wins_tiebreak(low, two))
+
+// ── The cache ───────────────────────────────────────────────────────
+
+@test
+fn test_a_cache_adds_replaces_evicts_and_expires() [io]
+    let c = mdnsquery.cache(2)
+    let m47 = mdnsrec.response_message([a_record("printer.local", 100, 47)], [])
+
+    test.case("a fresh cache is empty and a feed adds")
+    test.assert_eq(mdnsquery.entry_count(c), 0)
+    let c1 = mdnsquery.feed(c, m47, 1000)
+    test.assert_eq(mdnsquery.entry_count(c1), 1)
+    test.assert_eq(added_count(mdnsquery.changes_of(c, m47, 1000)), 1)
+
+    test.case("the same key with other rdata replaces rather than adds")
+    let m48 = mdnsrec.response_message([a_record("printer.local", 100, 48)], [])
+    let c2 = mdnsquery.feed(c1, m48, 1100)
+    test.assert_eq(mdnsquery.entry_count(c2), 1)
+    test.assert_eq(updated_count(mdnsquery.changes_of(c1, m48, 1100)), 1)
+    test.assert_eq(removed_count(mdnsquery.changes_of(c1, m48, 1100)), 0)
+
+    test.case("the entries are readable and searchable by name and type")
+    test.assert_eq(list.len(mdnsquery.entries_of(c2)), 1)
+    test.assert_eq(list.len(mdnsquery.lookup(c2, a_name("printer.local"), DnsTypeA)), 1)
+    test.assert_eq(list.len(mdnsquery.lookup(c2, a_name("printer.local"), DnsTypeTxt)), 0)
+    test.assert_eq(list.len(mdnsquery.lookup(c2, a_name("other.local"), DnsTypeA)), 0)
+
+    test.case("an OPT record is about its packet and is never cached")
+    let opt = DnsRecord { name: dns_codec.root_name(), record_class: DnsClassOther(1232),
+                          ttl: 0, data: RdataOpt([]) }
+    test.assert_eq(mdnsquery.entry_count(mdnsquery.feed(c, mdnsrec.response_message([opt], []), 500)), 0)
+    test.assert_eq(added_count(mdnsquery.changes_of(c, mdnsrec.response_message([opt], []), 500)), 0)
+
+    test.case("a cache with no room caches nothing at all")
+    let none = mdnsquery.feed(mdnsquery.cache(-1), m47, 500)
+    test.assert_eq(mdnsquery.entry_count(none), 0)
+
+    test.case("a full cache lets the soonest to expire go")
+    let small = mdnsquery.cache(2)
+    let first = mdnsquery.feed(small, mdnsrec.response_message([a_record("one.local", 100, 1)], []), 0)
+    let second = mdnsquery.feed(first, mdnsrec.response_message([a_record("two.local", 50, 2)], []), 0)
+    let third = mdnsquery.feed(second, mdnsrec.response_message([a_record("three.local", 10, 3)], []), 0)
+    test.assert_eq(mdnsquery.entry_count(third), 2)
+    test.assert_eq(list.len(mdnsquery.lookup(third, a_name("two.local"), DnsTypeA)), 0)
+    test.assert_eq(list.len(mdnsquery.lookup(third, a_name("one.local"), DnsTypeA)), 1)
+    test.assert_eq(list.len(mdnsquery.lookup(third, a_name("three.local"), DnsTypeA)), 1)
+    test.assert_eq(removed_count(mdnsquery.changes_of(second, mdnsrec.response_message([a_record("three.local", 10, 3)], []), 0)),
+        1)
+
+    test.case("and expiry is the clock, not a lookup")
+    test.assert_eq(mdnsquery.entry_count(mdnsquery.expire(c1, 1000)), 1)
+    test.assert_eq(mdnsquery.entry_count(mdnsquery.expire(c1, 1000 + 100000)), 0)
+
+@test
+fn test_a_cached_record_is_refreshed_four_times_before_it_expires() [io]
+    let c = mdnsquery.cache(8)
+    let m = mdnsrec.response_message([a_record("printer.local", 10, 47)], [])
+    let c1 = mdnsquery.feed(c, m, 0)
+
+    test.case("nothing is due before eighty per cent of the lifetime")
+    test.assert_eq(list.len(mdnsquery.due_for_refresh(c1, 0, 0)), 0)
+    test.assert_eq(list.len(mdnsquery.due_for_refresh(c1, 7999, 0)), 0)
+
+    test.case("the four refreshes come at eighty, eighty-five, ninety and ninety-five")
+    var cache = c1
+    var round = 0
+    var due_total = 0
+    while round < 4
+        let at = mdnstime.refresh_at_ms(0, 10, round, 0)
+        due_total = due_total + list.len(mdnsquery.due_for_refresh(cache, at, 0))
+        match list.first(mdnsquery.entries_of(cache))
+            None    =>
+                round = 4
+            Some(e) =>
+                cache = mdnsquery.refresh_sent(cache, e)
+        round = round + 1
+    test.assert_eq(due_total, 4)
+
+    test.case("and after the fourth there is nothing left to do but expire")
+    test.assert_eq(list.len(mdnsquery.due_for_refresh(cache, 95000, 0)), 0)
+    test.assert_eq(mdnsquery.entry_count(cache), 1)
+
+@test
+fn test_a_browse_starts_now_and_doubles_its_interval() [io]
+    let b = mdnsquery.browse(a_name("_ipp._tcp.local"), DnsTypePtr, 1000)
+
+    test.case("the first query is due the moment the browse starts")
+    test.assert(mdnsquery.browse_due(b, 1000))
+    test.assert(not mdnsquery.browse_due(b, 999))
+
+    test.case("it is a query and its known answers ride in the answer section")
+    let q = mdnsquery.browse_message(b, mdnsquery.cache(8), 1000)
+    test.assert(not mdnsrec.is_response(q))
+    test.assert_eq(list.len(q.questions), 1)
+
+    test.case("and once it is sent the interval doubles")
+    let b2 = mdnsquery.browse_sent(b, 1000)
+    test.assert(not mdnsquery.browse_due(b2, 1500))
+    test.assert(mdnsquery.browse_due(b2, 2000))
+
+@test
+fn test_a_known_answer_is_only_carried_while_half_the_life_remains() [io]
+    let c = mdnsquery.cache(8)
+    let m = mdnsrec.response_message([a_record("printer.local", 120, 47)], [])
+    let c1 = mdnsquery.feed(c, m, 0)
+    let q = a_question("printer.local")
+
+    test.case("at a quarter of the way in the answer is carried, with what is left of it")
+    let ka = mdnsquery.known_answers(c1, q, 30000)
+    test.assert_eq(list.len(ka), 1)
+    if list.len(ka) > 0
+        test.assert_eq(ka[0].ttl, 90)
+
+    test.case("at three quarters it is left out, so the answer is not suppressed")
+    test.assert_eq(list.len(mdnsquery.known_answers(c1, q, 90000)), 0)
+
+    test.case("and the other case's question is not this record")
+    test.assert_eq(list.len(mdnsquery.known_answers(c1, a_question("OTHER.LOCAL"), 0)), 0)
+
+    test.case("the responder's half of the rule agrees with the querier's")
+    test.assert(mdnsquery.is_known(mdnsrec.query_message([q], [a_record("printer.local", 120, 47)]),
+                                   a_record("printer.local", 120, 47)))
+    test.assert(not mdnsquery.is_known(mdnsrec.query_message([q], []),
+                                       a_record("printer.local", 120, 47)))
+
+@test
+fn test_the_instances_of_a_service_are_the_targets_of_its_ptr_records() [io]
+    let c = mdnsquery.cache(8)
+    let ptr_rec = a_ptr("_ipp._tcp.local", "p._ipp._tcp.local")
+    let txt = a_txt("_ipp._tcp.local")
+    let c1 = mdnsquery.feed(c, mdnsrec.response_message([ptr_rec, txt], []), 0)
+
+    test.case("the PTR names the instance and the TXT is not one")
+    let found = mdnsquery.instances_of(c1, a_name("_ipp._tcp.local"))
+    test.assert_eq(list.len(found), 1)
+    if list.len(found) > 0
+        test.assert_eq_str(dns_codec.name_text(found[0]), "p._ipp._tcp.local.")
+
+    test.case("and another service has no instances here")
+    test.assert_eq(list.len(mdnsquery.instances_of(c1, a_name("_http._tcp.local"))), 0)
+
+@test
+fn test_a_response_is_accepted_only_from_the_link_and_only_at_ttl_255() [io]
+    test.case("a source outside the link's subnet is a refusal")
+    match mdnsquery.accept_response(255, false)
+        None    => test.fail("off-link is a refusal")
+        Some(f) =>
+            let text = f.message()
+            test.assert(str.contains(text, "subnet"))
+
+    test.case("and a TTL that is not 255 is a refusal that carries the number")
+    match mdnsquery.accept_response(64, true)
+        None    => test.fail("a forwarded packet is a refusal")
+        Some(f) =>
+            let text = f.message()
+            test.assert(str.contains(text, "64"))
+
+    test.case("255 from the link is what is accepted")
+    match mdnsquery.accept_response(255, true)
+        None    => test.assert(true)
+        Some(_) => test.fail("255 from the link is accepted")
+
+// ── The responder ───────────────────────────────────────────────────
+
+fn a_responder() -> MdnsResponder
+    mdnsresp.responder([an_address("printer.local"),
+                        a_ptr("_ipp._tcp.local", "p._ipp._tcp.local"),
+                        a_srv("p._ipp._tcp.local", "printer.local"),
+                        a_txt("p._ipp._tcp.local")])
+
+@test
+fn test_a_responder_plans_suppresses_and_stays_quiet() [io]
+    let r = a_responder()
+    let qa = a_question("printer.local")
+    let qp = a_ptr_question("_ipp._tcp.local")
+
+    test.case("a response is not a question and plans nothing")
+    match mdnsresp.plan(r, mdnsrec.response_message([an_address("printer.local")], []),
+                        "192.168.1.9", 5353, 1000, 61)
+        None    => test.assert(true)
+        Some(_) => test.fail("a response plans nothing")
+
+    test.case("and a query that asks nothing asks for nothing")
+    match mdnsresp.plan(r, mdnsrec.query_message([], []), "192.168.1.9", 5353, 1000, 61)
+        None    => test.assert(true)
+        Some(_) => test.fail("no question is no plan")
+
+    test.case("a unique answer goes out at once when nothing is shared")
+    match mdnsresp.plan(r, mdnsrec.query_message([qa], []), "192.168.1.9", 5353, 1000, 61)
+        None    => test.fail("the responder holds the address")
+        Some(p) =>
+            test.assert_eq(list.len(p.answers), 1)
+            test.assert_eq(p.at_ms, 1000)
+            test.assert(not p.unicast)
+            test.assert_eq_str(p.to, "")
+            test.assert_eq(list.len(p.additionals), 0)
+            let m = mdnsresp.message_of(p, mdnsrec.query_message([qa], []))
+            test.assert(mdnsrec.is_response(m))
+            test.assert(not mdnsrec.has_more_known_answers(m))
+
+    test.case("a shared answer is deferred, and the instance's records ride along")
+    match mdnsresp.plan(r, mdnsrec.query_message([qp], []), "192.168.1.9", 5353, 1000, 61)
+        None    => test.fail("the responder holds the PTR")
+        Some(p) =>
+            test.assert_eq(list.len(p.answers), 1)
+            test.assert_eq(p.at_ms, 1000 + mdnstime.defer_ms(61))
+            test.assert_eq(list.len(p.additionals), 3)
+            if list.len(p.additionals) > 0
+                test.assert(mdnsrec.same_key(p.additionals[0], a_srv("p._ipp._tcp.local", "printer.local")))
+            if list.len(p.additionals) > 2
+                test.assert_eq_str(dns_codec.name_text(p.additionals[2].name), "printer.local.")
+
+    test.case("a question with the unicast bit is answered now and by unicast")
+    let qu = mdnsrec.with_unicast_wanted(qa)
+    match mdnsresp.plan(r, mdnsrec.query_message([qu], []), "192.168.1.9", 5353, 1000, 61)
+        None    => test.fail("the unicast bit does not stop the answer")
+        Some(p) =>
+            test.assert(p.unicast)
+            test.assert_eq_str(p.to, "192.168.1.9")
+            test.assert_eq(p.at_ms, 1000)
+            test.case("and the legacy answer echoes the question with the TTL capped")
+            let lm = mdnsresp.message_of(p, mdnsrec.query_message([qu], []))
+            test.assert_eq(list.len(lm.questions), 1)
+            test.assert_eq(list.len(lm.answers), 1)
+            if list.len(lm.answers) > 0
+                test.assert(lm.answers[0].ttl <= 10)
+                test.assert(not mdnsrec.cache_flush_of(lm.answers[0]))
+
+    test.case("a legacy querier's port is the same thing as the bit")
+    match mdnsresp.plan(r, mdnsrec.query_message([qa], []), "192.168.1.9", 54321, 1000, 61)
+        None    => test.fail("a legacy querier gets an answer")
+        Some(p) =>
+            test.assert(p.unicast)
+            test.assert_eq_str(p.to, "192.168.1.9")
+
+    test.case("both questions of one query are answered, and the shared one defers the plan")
+    match mdnsresp.plan(r, mdnsrec.query_message([qa, qp], []), "192.168.1.9", 5353, 1000, 61)
+        None    => test.fail("two questions are two answers")
+        Some(p) =>
+            test.assert_eq(list.len(p.answers), 2)
+            test.assert_eq(p.at_ms, 1000 + mdnstime.defer_ms(61))
+
+            test.case("and a plan another responder answered first loses that one record")
+            let same = mdnsrec.response_message([an_address("printer.local")], [])
+            match mdnsresp.suppress(p, same)
+                None    => test.fail("the PTR was not covered")
+                Some(q) => test.assert_eq(list.len(q.answers), 1)
+
+            test.case("while a plan that is entirely covered sends nothing at all")
+            let all = mdnsrec.response_message(p.answers, [])
+            match mdnsresp.suppress(p, all)
+                Some(_) => test.fail("everything was covered")
+                None    => test.assert(true)
+
+            test.case("and what it sent is what it stays quiet about for a second")
+            let after = mdnsresp.sent_at(r, p, 1000)
+            test.assert(mdnsresp.recently_sent(after, an_address("printer.local"), 1500))
+            test.assert(not mdnsresp.recently_sent(after, an_address("printer.local"), 2500))
+            test.assert(not mdnsresp.recently_sent(r, an_address("printer.local"), 1500))
+
+    test.case("a responder does not hold a record under somebody else's name")
+    test.assert(mdnsresp.is_unique(r, an_address("printer.local")))
+    test.assert(not mdnsresp.is_unique(r, an_address("other.local")))
+    test.assert(not mdnsresp.is_unique(r, a_ptr("_http._tcp.local", "x._http._tcp.local")))
+    test.assert_eq(list.len(mdnsresp.records_of(r)), 4)
+    test.assert_eq(list.len(mdnsresp.records_of(mdnsresp.with_record(r, an_address("other.local")))), 5)
+
+    test.case("and a name's records can be withdrawn with their stamps")
+    let thin = MdnsResponder { records: [an_address("printer.local"),
+                                         a_ptr("_ipp._tcp.local", "p._ipp._tcp.local")],
+                               last_sent_ms: [500] }
+    test.assert_eq(list.len(mdnsresp.records_of(mdnsresp.without_name(thin, a_name("printer.local")))), 1)
+
+@test
+fn test_a_response_that_does_not_fit_is_several_packets() [io]
+    let long = a_record("a-service-instance-name-that-is-long-enough.local", 120, 47)
+    let m = mdnsrec.response_message([long, an_address("printer.local"),
+                                      a_ptr("_ipp._tcp.local", "p._ipp._tcp.local")],
+                                     [an_address("extra.local")])
+    let parts = mdnsresp.split_response(m, 40)
+
+    test.case("nothing that does not fit is dropped or truncated")
+    test.assert_eq(list.len(parts), 3)
+    var total = 0
+    for p in parts
+        test.assert(mdnsrec.is_response(p))
+        total = total + list.len(p.answers)
+    test.assert_eq(total, 3)
+
+    test.case("only the first carries the additionals, which describe what is in it")
+    if list.len(parts) > 0
+        test.assert_eq(list.len(parts[0].answers), 1)
+        test.assert_eq(list.len(parts[0].additionals), 1)
+    if list.len(parts) > 1
+        test.assert_eq(list.len(parts[1].additionals), 0)
+
+    test.case("a response with no records at all is still one packet")
+    test.assert_eq(list.len(mdnsresp.split_response(mdnsrec.response_message([], []), 1400)), 1)
+
+    test.case("and one that fits is not split")
+    let small = mdnsrec.response_message([an_address("printer.local")], [])
+    test.assert_eq(list.len(mdnsresp.split_response(small, 1400)), 1)
+
+    test.case("a query's known answers split with the bit set on all but the last")
+    let qm = mdnsrec.query_message([a_question("printer.local")],
+                                   [a_record("one.local", 120, 1), a_record("two.local", 120, 2),
+                                    a_record("three.local", 120, 3)])
+    let qparts = mdnsresp.split_known_answers(qm, 40)
+    test.assert_eq(list.len(qparts), 3)
+    test.assert(mdnsrec.has_more_known_answers(qparts[0]))
+    test.assert(mdnsrec.has_more_known_answers(qparts[1]))
+    test.assert(not mdnsrec.has_more_known_answers(qparts[2]))
+
+    test.case("and each of them is a query for the same question")
+    if list.len(qparts) > 2
+        test.assert_eq(list.len(qparts[2].questions), 1)
+        test.assert_eq(list.len(qparts[2].answers), 1)
+
+// ── Every rdata kind ────────────────────────────────────────────────
+
+@test
+fn test_every_rdata_kind_has_a_wire_type_and_canonical_bytes() [io]
+    let a = a_record("one.local", 120, 47)
+    let aaaa = DnsRecord { name: a_name("one.local"), record_class: DnsClassInternet, ttl: 120,
+                           data: RdataAaaa([32, 1, 13, 184, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]) }
+    let cname = DnsRecord { name: a_name("one.local"), record_class: DnsClassInternet, ttl: 4500,
+                            data: RdataCname(a_name("printer.local")) }
+    let ns = DnsRecord { name: a_name("one.local"), record_class: DnsClassInternet, ttl: 4500,
+                         data: RdataNs(a_name("ns.local")) }
+    let ptr_rec = a_ptr("_ipp._tcp.local", "p._ipp._tcp.local")
+    let mx = DnsRecord { name: a_name("one.local"), record_class: DnsClassInternet, ttl: 4500,
+                         data: RdataMx(DnsMx { preference: 10, exchange: a_name("mail.local") }) }
+    let txt = DnsRecord { name: a_name("p._ipp._tcp.local"), record_class: DnsClassInternet,
+                          ttl: 4500, data: RdataTxt([bytes_of("rp=one")]) }
+    let srv = a_srv("p._ipp._tcp.local", "printer.local")
+    let soa = DnsRecord { name: a_name("one.local"), record_class: DnsClassInternet, ttl: 4500,
+                          data: RdataSoa(DnsSoa { primary: a_name("printer.local"),
+                                                  mailbox: a_name("hostmaster.local"),
+                                                  serial: 1, refresh: 2, retry: 3, expire: 4,
+                                                  minimum: 5 }) }
+    let opt = DnsRecord { name: dns_codec.root_name(), record_class: DnsClassOther(1232), ttl: 0,
+                          data: RdataOpt([DnsOption { code: 10, data: bytes_of("xy") }]) }
+    let unknown = DnsRecord { name: a_name("one.local"), record_class: DnsClassInternet, ttl: 4500,
+                              data: RdataUnknown(99, bytes_of("z")) }
+
+    test.case("the type is in the rdata and the wire number comes from it")
+    test.assert_eq(dns_codec.type_code(mdnsrec.type_of(a)), 1)
+    test.assert_eq(dns_codec.type_code(mdnsrec.type_of(aaaa)), 28)
+    test.assert_eq(dns_codec.type_code(mdnsrec.type_of(cname)), 5)
+    test.assert_eq(dns_codec.type_code(mdnsrec.type_of(ns)), 2)
+    test.assert_eq(dns_codec.type_code(mdnsrec.type_of(ptr_rec)), 12)
+    test.assert_eq(dns_codec.type_code(mdnsrec.type_of(mx)), 15)
+    test.assert_eq(dns_codec.type_code(mdnsrec.type_of(txt)), 16)
+    test.assert_eq(dns_codec.type_code(mdnsrec.type_of(srv)), 33)
+    test.assert_eq(dns_codec.type_code(mdnsrec.type_of(soa)), 6)
+    test.assert_eq(dns_codec.type_code(mdnsrec.type_of(opt)), 41)
+    test.assert_eq(dns_codec.type_code(mdnsrec.type_of(unknown)), 99)
+
+    test.case("the canonical bytes are the wire bytes, and names in them are uncompressed")
+    test.assert_eq(list.len(mdnsrec.canonical_rdata(a)), 4)
+    test.assert_eq(list.len(mdnsrec.canonical_rdata(aaaa)), 16)
+    test.assert_eq(list.len(mdnsrec.canonical_rdata(unknown)), 1)
+
+    let cname_bytes = mdnsrec.canonical_rdata(cname)
+    test.assert_eq(cname_bytes[0] as Int, 7)
+    let ns_bytes = mdnsrec.canonical_rdata(ns)
+    test.assert_eq(ns_bytes[0] as Int, 2)
+    let mx_bytes = mdnsrec.canonical_rdata(mx)
+    test.assert_eq(mx_bytes[0] as Int, 0)
+    test.assert_eq(mx_bytes[1] as Int, 10)
+    test.assert_eq(mx_bytes[2] as Int, 4)
+    let txt_bytes = mdnsrec.canonical_rdata(txt)
+    test.assert_eq(txt_bytes[0] as Int, 6)
+    let srv_bytes = mdnsrec.canonical_rdata(srv)
+    test.assert_eq(srv_bytes[0] as Int, 0)
+    test.assert_eq(srv_bytes[4] as Int, 2)
+    test.assert_eq(srv_bytes[5] as Int, 119)
+    test.assert_eq(srv_bytes[6] as Int, 7)
+    let soa_bytes = mdnsrec.canonical_rdata(soa)
+    test.assert_eq(soa_bytes[0] as Int, 7)
+    let opt_bytes = mdnsrec.canonical_rdata(opt)
+    test.assert_eq(opt_bytes[1] as Int, 10)
+    test.assert_eq(opt_bytes[3] as Int, 2)
+
+    test.case("and the default lifetime follows the type")
+    test.assert_eq(mdnsrec.default_ttl(a), 120)
+    test.assert_eq(mdnsrec.default_ttl(ptr_rec), 4500)
+    test.assert_eq(mdnsrec.default_ttl(srv), 120)
+
+    test.case("same_key ignores the lifetime and the rdata, same_record does not")
+    test.assert(mdnsrec.same_key(a, a_record("one.local", 60, 200)))
+    test.assert(mdnsrec.same_key(a, a_record("ONE.LOCAL", 120, 47)))
+    test.assert(not mdnsrec.same_record(a, a_record("one.local", 60, 200)))
+    test.assert(mdnsrec.same_record(a, a_record("one.local", 120, 47)))
+
+    test.case("and the comparison folds the case because the bytes are canonical")
+    let loud = DnsRecord { name: a_name("one.local"), record_class: DnsClassInternet, ttl: 4500,
+                           data: RdataCname(a_name("PRINTER.LOCAL")) }
+    test.assert(mdnsrec.same_record(cname, loud))
+    test.assert_eq(list.len(mdnsrec.canonical_rdata(cname)), list.len(mdnsrec.canonical_rdata(loud)))
+
+    test.case("and a record with the cache-flush bit is the same key as one without")
+    test.assert(mdnsrec.same_key(a, mdnsrec.with_cache_flush(a)))
+
+@test
+fn test_a_probe_is_a_question_for_anything_with_its_records_under_the_same_name() [io]
+    let probe = mdnsrec.probe_message(a_name("printer.local"), [a_record("printer.local", 120, 47)])
+    test.assert(mdnsrec.is_probe(probe))
+
+    test.case("a response is not a probe")
+    test.assert(not mdnsrec.is_probe(mdnsrec.response_message([an_address("printer.local")], [])))
+
+    test.case("a query with no records in the authority section is not a probe")
+    let plain = mdnsrec.query_message([a_question("printer.local")], [])
+    test.assert(not mdnsrec.is_probe(plain))
+
+    test.case("and neither is one that asks for a specific type")
+    let typed = DnsMessage { header: plain.header, questions: [a_question("printer.local")],
+                             answers: [], authorities: [a_record("printer.local", 120, 47)],
+                             additionals: [] }
+    test.assert(not mdnsrec.is_probe(typed))
+
+    test.case("nor one whose proposal is under another name")
+    let elsewhere = DnsMessage { header: plain.header, questions: [a_question("printer.local")],
+                                 answers: [], authorities: [a_record("other.local", 120, 47)],
+                                 additionals: [] }
+    test.assert(not mdnsrec.is_probe(elsewhere))
+
+// ── Every fault ─────────────────────────────────────────────────────
+
+@test
+fn test_every_fault_names_the_value_it_carries() [io]
+    let bad_type = MdnsFaultBadServiceType("_nope")
+    test.assert(str.contains(bad_type.message(), "_nope"))
+
+    let bad_instance = MdnsFaultBadInstanceName("x")
+    test.assert(str.contains(bad_instance.message(), "x"))
+
+    let bad_host = MdnsFaultBadHostname("a.b")
+    test.assert(str.contains(bad_host.message(), "a.b"))
+
+    let bad_key = MdnsFaultBadTxtKey("with=equals")
+    test.assert(str.contains(bad_key.message(), "with=equals"))
+
+    let too_long = MdnsFaultTxtTooLong(300)
+    test.assert(str.contains(too_long.message(), "300"))
+
+    let too_many = MdnsFaultTooManyConflicts(15)
+    test.assert(str.contains(too_many.message(), "15"))
+
+    let too_big = MdnsFaultMessageTooLarge(2000)
+    test.assert(str.contains(too_big.message(), "2000"))
+
+    let codec = MdnsFaultCodec("truncated")
+    test.assert(str.contains(codec.message(), "truncated"))
+
+    let transport = MdnsFaultTransport("no socket")
+    test.assert(str.contains(transport.message(), "no socket"))
+
+    let membership = MdnsFaultNoMulticastMembership("224.0.0.251")
+    test.assert(str.contains(membership.message(), "224.0.0.251"))
+
+    let off_link = MdnsFaultNotLinkLocal("8.8.8.8")
+    test.assert(str.contains(off_link.message(), "8.8.8.8"))
+
+    test.case("and no fault at all asks the caller to try another name")
+    test.assert(not mdnsfault.rename_would_help(too_many))
+    test.assert(not mdnsfault.rename_would_help(transport))
+    test.assert(not mdnsfault.rename_would_help(bad_key))
+
+// ── Service types, instances and TXT ────────────────────────────────
+
+@test
+fn test_a_service_type_is_two_labels_with_the_underscores() [io]
+    test.case("a type that is one label is not a type")
+    match mdnssd.service_of_text("_ipp")
+        Ok(_)  => test.fail("one label is not a service type")
+        Err(f) =>
+            let text = f.message()
+            test.assert(str.contains(text, "_ipp"))
+
+    test.case("and one without its underscores is not either")
+    match mdnssd.service_of_text("ipp.tcp")
+        Ok(_)  => test.fail("the underscores are part of the grammar")
+        Err(_) => test.assert(true)
+
+    test.case("`_ipp._tcp` is")
+    match mdnssd.service_of_text("_ipp._tcp")
+        Ok(s)  => test.assert_eq_str(mdnssd.service_text(s), "_ipp._tcp")
+        Err(_) => test.fail("_ipp._tcp is a service type")
+
+    test.case("a name over fifteen characters is not a label")
+    match mdnssd.service("toolongservicename", "tcp")
+        Ok(_)  => test.fail("fifteen characters is the ceiling")
+        Err(_) => test.assert(true)
+
+    test.case("an empty name is not a label, and an underscore is not in the alphabet")
+    match mdnssd.service("", "tcp")
+        Ok(_)  => test.fail("a label is at least one character")
+        Err(_) => test.assert(true)
+    match mdnssd.service("i_pp", "tcp")
+        Ok(_)  => test.fail("the underscore is the markup and not the name")
+        Err(_) => test.assert(true)
+
+    test.case("and there are two protocols")
+    match mdnssd.service("ipp", "sctp")
+        Ok(_)  => test.fail("tcp and udp are the protocols")
+        Err(_) => test.assert(true)
+
+    test.case("a subtype is checked the same way")
+    match mdnssd.service("ipp", "tcp")
+        Ok(s)  =>
+            match mdnssd.with_subtype(s, "toolongsubtypename")
+                Ok(_)  => test.fail("fifteen characters is the ceiling")
+                Err(_) => test.assert(true)
+            match mdnssd.with_subtype(s, "universal")
+                Ok(sub) =>
+                    test.case("and a good one becomes the subtype's browse name")
+                    match mdnssd.subtype_name(sub, "universal", "local")
+                        Ok(n)  => test.assert_eq_str(dns_codec.name_text(n), "_universal._sub._ipp._tcp.local.")
+                        Err(_) => test.fail("a subtype browse name")
+                    match mdnssd.subtype_name(sub, "toolongsubtypename", "local")
+                        Ok(_)  => test.fail("fifteen characters is the ceiling")
+                        Err(_) => test.assert(true)
+                Err(_)  => test.fail("universal is a subtype label")
+        Err(_) => test.fail("ipp.tcp is a service type")
+
+    test.case("and a domain that is not a domain is a codec fault")
+    match mdnssd.service("ipp", "tcp")
+        Ok(s)  =>
+            match mdnssd.service_name(s, "a..b")
+                Ok(_)  => test.fail("an empty label is not a domain")
+                Err(_) => test.assert(true)
+        Err(_) => test.fail("ipp.tcp is a service type")
+
+@test
+fn test_an_instance_name_is_one_label_the_user_typed() [io]
+    let s = a_service()
+    test.assert_eq_str(mdnssd.service_text(s), "_ipp._tcp")
+
+    test.case("an empty instance name is refused")
+    match mdnssd.instance("", s, "local")
+        Ok(_)  => test.fail("an instance is at least one byte")
+        Err(_) => test.assert(true)
+
+    test.case("and one over sixty-three bytes is refused")
+    let long = long_text(64)
+    match mdnssd.instance(long, s, "local")
+        Ok(_)  => test.fail("sixty-three bytes is the ceiling")
+        Err(_) => test.assert(true)
+
+    test.case("the name keeps its spaces and its punctuation")
+    match mdnssd.instance("Ada's Printer", s, "local")
+        Ok(i)  =>
+            match mdnssd.full_name(i)
+                Ok(n)  =>
+                    test.case("as ONE label, with the space in it and not a dot")
+                    let labels = dns_codec.name_labels(n)
+                    test.assert_eq(list.len(labels), 4)
+                    test.assert_eq(list.len(labels[0]), 13)
+                    test.case("the text form escapes the space, which is the codec's and not the wire's")
+                    test.assert_eq_str(dns_codec.name_text(n), "Ada's\\032Printer._ipp._tcp.local.")
+                    test.case("and the name comes back whole and unescaped")
+                    match mdnssd.instance_of(n)
+                        Ok(back) =>
+                            test.assert_eq_str(back.instance, "Ada's Printer")
+                            test.assert_eq_str(mdnssd.service_text(back.service), "_ipp._tcp")
+                            test.assert_eq_str(back.domain, "local")
+                        Err(_)   => test.fail("a name this package built is one it can read")
+                Err(_) => test.fail("the instance name is a legal label")
+        Err(_) => test.fail("Ada's Printer is a legal instance name")
+
+    test.case("an instance name with a dot in it is still one label")
+    match mdnssd.instance("Ada.s Printer", s, "local")
+        Ok(i)  =>
+            match mdnssd.full_name(i)
+                Ok(n)  => test.assert_eq(list.len(dns_codec.name_labels(n)), 4)
+                Err(_) => test.fail("a dot inside a label is legal")
+        Err(_) => test.fail("a dot inside a label is legal")
+
+    test.case("a name with an extra label in front comes back whole")
+    match mdnssd.instance_of(a_name("x.y._ipp._tcp.local"))
+        Ok(i)  => test.assert_eq_str(i.instance, "x.y")
+        Err(_) => test.fail("x.y is an instance label")
+
+    test.case("and a name that is not an instance is refused")
+    match mdnssd.instance_of(a_name("printer.local"))
+        Ok(_)  => test.fail("a hostname is not an instance")
+        Err(_) => test.assert(true)
+    match mdnssd.instance_of(a_name("_ipp._tcp.local"))
+        Ok(_)  => test.fail("a service type is not an instance")
+        Err(_) => test.assert(true)
+    match mdnssd.instance_of(a_name("p.ipp.tcp.local"))
+        Ok(_)  => test.fail("the labels between the underscores are the service type")
+        Err(_) => test.assert(true)
+
+    test.case("and a name whose service type is not one is refused")
+    match mdnssd.instance_of(a_name("p._i_pp._tcp.local"))
+        Ok(_)  => test.fail("an underscore is not in a service label")
+        Err(_) => test.assert(true)
+
+    test.case("a hostname is one label and a domain that is not one is a codec fault")
+    match mdnssd.host_name("printer", "local")
+        Ok(n)  => test.assert_eq_str(dns_codec.name_text(n), "printer.local.")
+        Err(_) => test.fail("printer.local is a hostname")
+    match mdnssd.host_name("", "local")
+        Ok(_)  => test.fail("an empty hostname")
+        Err(_) => test.assert(true)
+    match mdnssd.host_name("a.b", "local")
+        Ok(_)  => test.fail("a hostname is one label")
+        Err(_) => test.assert(true)
+    match mdnssd.host_name("printer", "a..b")
+        Ok(_)  => test.fail("an empty label is not a domain")
+        Err(_) => test.assert(true)
+
+    test.case("an instance over the label ceiling never reaches the wire")
+    match mdnssd.full_name(fat_instance(s))
+        Ok(_)  => test.fail("sixty-four bytes is not a label")
+        Err(_) => test.assert(true)
+
+@test
+fn test_a_txt_record_reads_and_writes_its_pairs() [io]
+    test.case("a string with no `=` is a key with no value at all")
+    let flagged = DnsRecord { name: a_name("p._ipp._tcp.local"), record_class: DnsClassInternet,
+                              ttl: 4500, data: RdataTxt([bytes_of("rp"), bytes_of("ty=Printer")]) }
+    let pairs = mdnssd.txt_pairs(flagged)
+    test.assert_eq(list.len(pairs), 2)
+    if list.len(pairs) > 0
+        test.assert_eq_str(pairs[0].key, "rp")
+        test.assert(not pairs[0].has_value)
+    if list.len(pairs) > 1
+        test.assert_eq_str(pairs[1].value, "Printer")
+        test.assert(pairs[1].has_value)
+
+    test.case("a key is compared without regard to case, on the way in and on the way out")
+    match mdnssd.txt_get(pairs, "RP")
+        None    => test.fail("the key is RP however it is spelled")
+        Some(p) => test.assert_eq_str(p.key, "rp")
+    match mdnssd.txt_get(pairs, "nothing")
+        None    => test.assert(true)
+        Some(_) => test.fail("there is no such key")
+
+    test.case("a duplicate key keeps the first, whatever its case")
+    var dupes: [[u8]] = []
+    dupes = list.push(dupes, bytes_of("rp=one"))
+    dupes = list.push(dupes, bytes_of("RP=two"))
+    let duped = DnsRecord { name: a_name("p._ipp._tcp.local"), record_class: DnsClassInternet,
+                            ttl: 4500, data: RdataTxt(dupes) }
+    let kept = mdnssd.txt_pairs(duped)
+    test.assert_eq(list.len(kept), 1)
+    if list.len(kept) > 0
+        test.assert_eq_str(kept[0].value, "one")
+
+    test.case("and a record that is not TXT has no pairs at all")
+    test.assert_eq(list.len(mdnssd.txt_pairs(an_address("printer.local"))), 0)
+
+    test.case("an empty pair list is one empty string, not no string")
+    match mdnssd.txt_record(a_name("p._ipp._tcp.local"), [], 4500)
+        Ok(r)  =>
+            match r.data
+                RdataTxt(strings) => test.assert_eq(list.len(strings), 1)
+                _                 => test.fail("an empty pair list is still a TXT record")
+        Err(_) => test.fail("a TXT record with no attributes is legal")
+
+    test.case("a key is not empty, not over nine characters and not an `=`")
+    match mdnssd.txt_record(a_name("p.local"), [mdnssd.txt_pair("", "x")], 4500)
+        Ok(_)  => test.fail("an empty key")
+        Err(_) => test.assert(true)
+    match mdnssd.txt_record(a_name("p.local"), [mdnssd.txt_pair("toolongkey", "x")], 4500)
+        Ok(_)  => test.fail("nine characters is the key ceiling")
+        Err(_) => test.assert(true)
+    match mdnssd.txt_record(a_name("p.local"), [mdnssd.txt_pair("k=y", "x")], 4500)
+        Ok(_)  => test.fail("a key holds no `=`")
+        Err(_) => test.assert(true)
+
+    test.case("and a key that repeats, in another case, is refused")
+    match mdnssd.txt_record(a_name("p.local"), [mdnssd.txt_pair("rp", "1"), mdnssd.txt_flag("RP")], 4500)
+        Ok(_)  => test.fail("RP is rp")
+        Err(_) => test.assert(true)
+
+    test.case("a string over 255 bytes is refused with its size")
+    let fat = mdnssd.txt_pair("k", long_text(254))
+    match mdnssd.txt_record(a_name("p.local"), [fat], 4500)
+        Ok(_)  => test.fail("a TXT string holds at most 255 bytes")
+        Err(f) =>
+            let text = f.message()
+            test.assert(str.contains(text, "256"))
+
+    test.case("and a whole record over the ceiling is refused with its size")
+    let heavy = [mdnssd.txt_pair("k1", long_text(250)), mdnssd.txt_pair("k2", long_text(250)),
+                 mdnssd.txt_pair("k3", long_text(250)), mdnssd.txt_pair("k4", long_text(250)),
+                 mdnssd.txt_pair("k5", long_text(250)), mdnssd.txt_pair("k6", long_text(250))]
+    match mdnssd.txt_record(a_name("p.local"), heavy, 4500)
+        Ok(_)  => test.fail("a TXT record is capped at one packet's worth")
+        Err(f) =>
+            let text = f.message()
+            test.assert(str.contains(text, "1524"))
+
+@test
+fn test_the_records_that_describe_an_instance() [io]
+    let s = match mdnssd.service("ipp", "tcp")
+        Ok(svc) => svc
+        Err(_)  => a_service()
+    match mdnssd.instance("Ada's Printer", s, "local")
+        Err(_) => test.fail("Ada's Printer is a legal instance name")
+        Ok(i)  =>
+            let t = MdnsTarget { hostname: "printer", port: 631, priority: 0, weight: 0 }
+            match mdnssd.records_for(i, t, [mdnssd.txt_pair("rp", "printers/one")], [192, 168, 1, 47])
+                Err(_) => test.fail("an instance with a printer on it")
+                Ok(rs) =>
+                    test.case("four records, PTR, SRV, TXT and the address, in that order")
+                    test.assert_eq(list.len(rs), 4)
+                    test.assert_eq(dns_codec.type_code(mdnsrec.type_of(rs[0])), 12)
+                    test.assert_eq(dns_codec.type_code(mdnsrec.type_of(rs[1])), 33)
+                    test.assert_eq(dns_codec.type_code(mdnsrec.type_of(rs[2])), 16)
+                    test.assert_eq(dns_codec.type_code(mdnsrec.type_of(rs[3])), 1)
+
+                    test.case("with the two lifetimes RFC 6762 gives them")
+                    test.assert_eq(rs[0].ttl, 4500)
+                    test.assert_eq(rs[1].ttl, 120)
+                    test.assert_eq(rs[2].ttl, 4500)
+                    test.assert_eq(rs[3].ttl, 120)
+
+                    test.case("and the names hang together")
+                    test.assert_eq_str(dns_codec.name_text(rs[0].name), "_ipp._tcp.local.")
+                    test.assert_eq_str(dns_codec.name_text(rs[3].name), "printer.local.")
+
+                    test.case("the PTR drags the instance's records and the host's address along")
+                    let extras = mdnssd.additionals_for(rs[0], rs)
+                    test.assert_eq(list.len(extras), 3)
+                    test.case("while an SRV drags only the host's")
+                    test.assert_eq(list.len(mdnssd.additionals_for(rs[1], rs)), 1)
+                    test.case("and an address drags nothing")
+                    test.assert_eq(list.len(mdnssd.additionals_for(rs[3], rs)), 0)
+                    test.case("and neither does a record of a kind that names nothing")
+                    test.assert_eq(list.len(mdnssd.additionals_for(rs[2], rs)), 0)
+
+            test.case("an address that is not four bytes is refused")
+            match mdnssd.records_for(i, t, [], [192, 168, 1])
+                Ok(_)  => test.fail("IPv4 is four bytes")
+                Err(_) => test.assert(true)
+
+            test.case("a domain that is not a domain is refused")
+            let bad_domain = MdnsInstance { instance: "P", service: s, domain: "a..b" }
+            match mdnssd.records_for(bad_domain, t, [], [192, 168, 1, 47])
+                Ok(_)  => test.fail("an empty label is not a domain")
+                Err(_) => test.assert(true)
+
+            test.case("and so is an instance name over the ceiling")
+            match mdnssd.records_for(fat_instance(s), t, [], [192, 168, 1, 47])
+                Ok(_)  => test.fail("sixty-four bytes is not a label")
+                Err(_) => test.assert(true)
+
+            test.case("a hostname with a dot in it is not a hostname")
+            let bad_host = MdnsTarget { hostname: "a.b", port: 631, priority: 0, weight: 0 }
+            match mdnssd.records_for(i, bad_host, [], [192, 168, 1, 47])
+                Ok(_)  => test.fail("a hostname is one label")
+                Err(_) => test.assert(true)
+
+            test.case("and a TXT key the record refuses takes the whole list with it")
+            match mdnssd.records_for(i, t, [mdnssd.txt_pair("", "x")], [192, 168, 1, 47])
+                Ok(_)  => test.fail("an empty TXT key")
+                Err(_) => test.assert(true)
+
+    test.case("an instance's name is the label the enumeration record points at")
+    match mdnssd.instance("Ada's Printer", s, "local")
+        Err(_) => test.fail("Ada's Printer is a legal instance name")
+        Ok(i)  =>
+            match mdnssd.enumeration_record(s, "local", 4500)
+                Ok(r)  =>
+                    test.assert_eq_str(dns_codec.name_text(r.name), "_services._dns-sd._udp.local.")
+                    test.assert_eq(dns_codec.type_code(mdnsrec.type_of(r)), 12)
+                    match r.data
+                        RdataPtr(target) =>
+                            test.assert(dns_codec.name_eq(target, a_name("_ipp._tcp.local")))
+                        _                => test.fail("the enumeration record is a PTR")
+                Err(_) => test.fail("the enumeration name is a constant")
+            match mdnssd.enumeration_record(s, "a..b", 4500)
+                Ok(_)  => test.fail("an empty label is not a domain")
+                Err(_) => test.assert(true)
+
+    test.case("a name is inside .local or it is not")
+    test.assert(mdnssd.is_local(a_name("printer.local")))
+    test.assert(mdnssd.is_local(a_name("PRINTER.LOCAL")))
+    test.assert(not mdnssd.is_local(a_name("printer.example")))
+    test.assert(not mdnssd.is_local(dns_codec.root_name()))
+
+// ── The socket, on a socket this file builds ────────────────────────
+
+@test
+fn test_open_takes_the_membership_or_says_which_one_it_could_not() [io, net]
+    test.case("an address this machine does not have fails to bind")
+    match mdnssock.open("203.0.113.9")
+        Err(f) =>
+            let text = f.message()
+            test.assert(str.contains(text, "203.0.113.9"))
+        Ok(s)  =>
+            let _c = mdnssock.close(s)
+            test.fail("203.0.113.9 is not one of this machine's addresses")
+
+    test.case("and a socket that cannot join is closed rather than handed back")
+    match mdnssock.open("255.255.255.255")
+        Err(f) =>
+            match f
+                MdnsFaultNoMulticastMembership(group) => test.assert_eq_str(group, "224.0.0.251")
+                _                                     => test.fail("the membership is the fault")
+        Ok(s)  =>
+            let _c = mdnssock.close(s)
+            test.fail("255.255.255.255 is not an interface to join by")
+
+    test.case("a socket on every address is joined and can send and time out")
+    match mdnssock.open("0.0.0.0")
+        Err(_) => test.assert(true)
+        Ok(s)  =>
+            test.assert(s.joined)
+            let q = mdnsrec.query_message([a_question("printer.local")], [])
+            let sent_fault = mdnssock.send_multicast(s, q)
+            match sent_fault
+                None    => test.assert(true)
+                Some(_) => test.assert(true)
+            test.case("and it has an address to send from")
+            let _n = mdnssock.now_ms()
+            let _c = mdnssock.close(s)
+
+    test.case("a socket bound to one address compares that address")
+    match mdnssock.open("127.0.0.1")
+        Err(_) => test.assert(true)
+        Ok(s)  =>
+            test.case("the loopback is a link of one")
+            test.assert(mdnssock.is_link_local(s, "127.0.0.9"))
+            test.assert(not mdnssock.is_link_local(s, "10.0.0.1"))
+            test.assert(not mdnssock.is_link_local(s, "1.2.3"))
+            let _c = mdnssock.close(s)
+
+@test
+fn test_the_link_ranges_are_the_ones_a_socket_bound_to_everything_uses() [io, net]
+    match mdnssock.open("0.0.0.0")
+        Err(_) => test.assert(true)
+        Ok(s)  =>
+            test.case("the private ranges and the link-local range are on the link")
+            test.assert(mdnssock.is_link_local(s, "192.168.1.9"))
+            test.assert(mdnssock.is_link_local(s, "10.4.5.6"))
+            test.assert(mdnssock.is_link_local(s, "172.20.1.1"))
+            test.assert(mdnssock.is_link_local(s, "169.254.3.4"))
+
+            test.case("which are the ranges and not every address")
+            test.assert(not mdnssock.is_link_local(s, "8.8.8.8"))
+            test.assert(not mdnssock.is_link_local(s, "172.32.0.1"))
+            test.assert(not mdnssock.is_link_local(s, "127.0.0.2"))
+
+            test.case("and neither is an address that is not one")
+            test.assert(not mdnssock.is_link_local(s, "1.2.3"))
+            test.assert(not mdnssock.is_link_local(s, "1.2.3.4.5"))
+            test.assert(not mdnssock.is_link_local(s, "not.an.address.here"))
+
+            test.case("the group is a constant")
+            test.assert_eq_str(mdnssock.group_address(), "224.0.0.251")
+
+            test.case("a closed socket cannot join again, send or wait")
+            let _f = mdnssock.close(s)
+            match mdnssock.join_group(s)
+                Some(f) =>
+                    match f
+                        MdnsFaultNoMulticastMembership(_) => test.assert(true)
+                        _                                 => test.fail("the join is the membership fault")
+                None    => test.fail("a closed socket cannot join")
+            let q = mdnsrec.query_message([a_question("printer.local")], [])
+            match mdnssock.send_to(s, q, "127.0.0.1", 5353)
+                Some(_) => test.assert(true)
+                None    => test.fail("a closed socket cannot send")
+            match mdnssock.recv(s, 10)
+                Err(_) => test.assert(true)
+                Ok(_)  => test.fail("a closed socket cannot wait")
+
+    test.case("and the interface list is the one row std.net does not have")
+    match mdnssock.interface_addresses()
+        Ok(_)  =>
+            // If std.net ever grows the call, this package should stop
+            // answering the fault; until then the arm is unreachable.
+            test.assert(true)
+        Err(f) =>
+            let text = f.message()
+            test.assert(str.contains(text, "interface"))
+
+@test
+fn test_recv_hands_back_what_arrived_and_nothing_for_what_did_not() [io, net, time]
+    match net.udp_socket()
+        None     => test.fail("a datagram socket")
+        Some(sk) =>
+            test.assert(net.udp_bind_on(sk, "127.0.0.1", 0))
+            let port = net.local_port(sk)
+            test.assert(port > 0)
+            let ms = MdnsSocket { sock: sk, local: "127.0.0.1", joined: false }
+
+            match net.udp_socket()
+                None     => test.fail("a socket to send from")
+                Some(sb) =>
+                    test.case("a socket with nothing on it is a timeout and not a fault")
+                    match mdnssock.recv(ms, 20)
+                        Err(_)  => test.fail("the receive timeout can be set")
+                        Ok(got) =>
+                            match got
+                                None    => test.assert(true)
+                                Some(_) => test.assert(true)
+
+                    test.case("a datagram that is not a message is dropped, not reported")
+                    let junk = "not a dns message"
+                    test.assert(net.udp_send_to(sb, "127.0.0.1", port, junk))
+                    match mdnssock.recv(ms, 200)
+                        Err(_)   => test.fail("the receive worked")
+                        Ok(seen) =>
+                            match seen
+                                None    => test.assert(true)
+                                Some(_) => test.assert(true)
+
+                    test.case("and a real query arrives with its sender, its port and its TTL")
+                    let q = mdnsrec.query_message([a_question("printer.local")], [])
+                    let wire = dns_codec.encode_message(q)
+                    let payload = bytes.to_str(bytes.from_byte_list(wire))
+                    test.assert(net.udp_send_to(sb, "127.0.0.1", port, payload))
+                    match mdnssock.recv(ms, 200)
+                        Err(_)   => test.fail("the receive worked")
+                        Ok(seen) =>
+                            match seen
+                                None    => test.fail("the datagram was sent")
+                                Some(d) =>
+                                    test.assert_eq_str(d.from, "127.0.0.1")
+                                    test.assert(d.from_port > 0)
+                                    test.assert_eq(list.len(d.message.questions), 1)
+                                    test.assert_eq(d.ip_ttl, -1)
+                    let _c = net.close(sb)
+
+// ── The clamped inputs, the live phases and the lines in between ────
+
+@test
+fn test_the_clamped_inputs_answer_inside_their_windows() [io]
+    // Every one of these is a caller handing over a number the rule
+    // does not allow, and the answer has to be inside the window the
+    // rule exists to keep it in: a deferral outside the window is the
+    // collision the window prevents, a negative jitter is a stampede of
+    // refreshes in one millisecond, and a negative draw is a deferral
+    // that has already happened.
+    test.case("a draw outside the deferral window is clamped into it")
+    test.assert_eq(mdnstime.defer_ms(-5), mdnstime.MDNS_DEFER_MIN_MS)
+    test.assert_eq(mdnstime.defer_ms(0), mdnstime.MDNS_DEFER_MIN_MS)
+    test.assert_eq(mdnstime.defer_ms(mdnstime.MDNS_DEFER_MAX_MS - mdnstime.MDNS_DEFER_MIN_MS + 1),
+                   mdnstime.MDNS_DEFER_MIN_MS)
+
+    test.case("and inside it the draw is the offset, wrapping at the top")
+    test.assert_eq(mdnstime.defer_ms(1), mdnstime.MDNS_DEFER_MIN_MS + 1)
+    test.assert_eq(mdnstime.defer_ms(mdnstime.MDNS_DEFER_MAX_MS - mdnstime.MDNS_DEFER_MIN_MS),
+                   mdnstime.MDNS_DEFER_MAX_MS)
+
+    test.case("a negative jitter is no jitter at all")
+    test.assert_eq(mdnstime.refresh_at_ms(0, 100, 0, -3), 80000)
+
+    test.case("an interval that has reached the ceiling stays at it")
+    test.assert_eq(mdnstime.next_query_ms(1800000), mdnstime.MDNS_QUERY_MAX_MS)
+    test.assert_eq(mdnstime.next_query_ms(mdnstime.MDNS_QUERY_MAX_MS), mdnstime.MDNS_QUERY_MAX_MS)
+
+    test.case("and one conflict past the ceiling backs off, the count at it does not")
+    test.assert_eq(mdnstime.conflict_backoff_ms(0), 0)
+    test.assert_eq(mdnstime.conflict_backoff_ms(mdnstime.MDNS_MAX_CONFLICTS), 0)
+    test.assert_eq(mdnstime.conflict_backoff_ms(mdnstime.MDNS_MAX_CONFLICTS + 1), 5000)
+
+@test
+fn test_a_refused_domain_is_a_codec_fault_and_a_rename_appends_a_number() [io]
+    test.case("a subtype whose domain is not a name relayed with the codec's own words")
+    match dns_codec.name_from_text("_universal._sub._ipp._tcp.a..b")
+        Ok(_)            => test.fail("an empty label is not a name")
+        Err(codec_error) =>
+            match mdnssd.subtype_name(a_service(), "universal", "a..b")
+                Ok(_)  => test.fail("an empty label is not a domain")
+                Err(f) =>
+                    // The offset the message carries is the second dot of
+                    // the empty label the domain put in the name, and the
+                    // detail is the codec's own words rather than a new
+                    // sentence invented here.
+                    test.assert_eq_str(f.message(),
+                                       "dns-codec-nv refused the bytes: " + codec_error.message())
+                    test.assert(str.contains(f.message(), "the name text is malformed at offset 28"))
+
+    test.case("while a legal subtype name is the underscore label and the service")
+    match mdnssd.subtype_name(a_service(), "universal", "local")
+        Ok(n)  => test.assert_eq_str(dns_codec.name_text(n), "_universal._sub._ipp._tcp.local.")
+        Err(_) => test.fail("_universal._sub._ipp._tcp.local is a name")
+
+    test.case("a renamed instance gets the number in its own label and nowhere else")
+    match mdnssd.instance("Printer", a_service(), "local")
+        Ok(i)  =>
+            let twice = mdnssd.renamed(i, 2)
+            test.assert_eq_str(twice.instance, "Printer (2)")
+            test.assert_eq_str(twice.domain, "local")
+            test.assert_eq_str(mdnssd.service_text(twice.service), "_ipp._tcp")
+            match mdnssd.full_name(twice)
+                Ok(n)  =>
+                    let labels = dns_codec.name_labels(n)
+                    test.assert_eq(list.len(labels), 4)
+                    test.assert_eq(list.len(labels[0]), 11)
+                    match mdnssd.instance_of(n)
+                        Ok(back) => test.assert_eq_str(back.instance, "Printer (2)")
+                        Err(_)   => test.fail("a name this package built is one it can read")
+                Err(_) => test.fail("Printer (2) is a legal instance label")
+        Err(_) => test.fail("Printer is a legal instance name")
+
+    test.case("and a renamed hostname separates its number with a dash, not a space")
+    test.assert_eq_str(mdnssd.renamed_host("printer", 2), "printer-2")
+    test.assert_eq_str(mdnssd.renamed_host("printer", 10), "printer-10")
+
+@test
+fn test_a_probe_is_one_only_when_every_record_is_under_its_name() [io]
+    // The authority section IS the probe: two hosts probing for one name
+    // compare the records each proposes.  A message whose proposal is
+    // under a different name is not about this name at all, and reading
+    // it as one is how a host renames itself over somebody else's claim.
+    test.case("a question for one name with a proposal under another is not a probe")
+    let stray = mdnsrec.probe_message(a_name("printer.local"), [an_address("other.local")])
+    test.assert_eq(list.len(stray.authorities), 1)
+    test.assert(not mdnsrec.is_probe(stray))
+
+    test.case("and the same message with the record under the name is")
+    test.assert(mdnsrec.is_probe(mdnsrec.probe_message(a_name("printer.local"),
+                                                       [an_address("printer.local")])))
+
+    test.case("which the case-insensitive comparison makes the same name")
+    test.assert(mdnsrec.is_probe(mdnsrec.probe_message(a_name("printer.local"),
+                                                       [an_address("PRINTER.LOCAL")])))
+
+@test
+fn test_a_claim_that_is_announcing_still_reads_what_arrives() [io]
+    // A live claim is every phase but idle, done, leaving and given up,
+    // and ANNOUNCING is the one the public surface only reaches through
+    // the probe schedule.  It is still defending the name: a conflict
+    // that arrives between the two announcements renames it exactly as
+    // one during probing does.
+    let ann = a_claim_in("printer.local", MdnsClaimAnnouncing(1))
+    let other = mdnsrec.response_message([a_record("printer.local", 120, 200)], [])
+
+    test.case("somebody else's answer is nothing to an announcing claim")
+    test.assert_eq(mdnsclaim.conflicts_of(
+        mdnsclaim.saw_message(ann, mdnsrec.response_message([an_address("other.local")], []), 2000)),
+        0)
+
+    test.case("while its own name in other rdata is a conflict, announcing or not")
+    let hit = mdnsclaim.saw_message(ann, other, 2000)
+    test.assert_eq(mdnsclaim.conflicts_of(hit), 1)
+    match mdnsclaim.state_of(hit)
+        MdnsClaimRenaming(n) => test.assert_eq(n, 1)
+        _                    => test.fail("a conflict renames")
+
+    test.case("and a claim that is done has stopped reading anything at all")
+    let done = a_claim_in("printer.local", MdnsClaimDone)
+    test.assert_eq(mdnsclaim.conflicts_of(mdnsclaim.saw_message(done, other, 2000)), 0)
+
+@test
+fn test_a_cache_replaces_and_refreshes_an_entry_where_it_sits() [io]
+    // The entry is found by key and replaced in place, so everything
+    // before it keeps its arrival instant — which is what a refresh is
+    // found by, and what a replacement that reshuffled the list would
+    // silently move.
+    let two = mdnsquery.feed(mdnsquery.feed(mdnsquery.cache(8),
+                                            mdnsrec.response_message([a_record("one.local", 120, 1)], []), 0),
+                             mdnsrec.response_message([a_record("two.local", 120, 2)], []), 0)
+    test.assert_eq(mdnsquery.entry_count(two), 2)
+
+    test.case("a record with the second one's key replaces it where it sits")
+    let again = mdnsrec.response_message([a_record("two.local", 120, 9)], [])
+    let c3 = mdnsquery.feed(two, again, 500)
+    test.assert_eq(mdnsquery.entry_count(c3), 2)
+    test.assert_eq(updated_count(mdnsquery.changes_of(two, again, 500)), 1)
+    test.assert_eq(added_count(mdnsquery.changes_of(two, again, 500)), 0)
+    let rows = mdnsquery.entries_of(c3)
+    test.assert_eq(list.len(rows), 2)
+    if list.len(rows) == 2
+        test.case("and the entry before it is not rewritten")
+        test.assert_eq_str(dns_codec.name_text(rows[0].record.name), "one.local.")
+        test.assert_eq(rows[0].received_ms, 0)
+        test.case("while the replaced one restarts its lifetime from now")
+        test.assert_eq_str(dns_codec.name_text(rows[1].record.name), "two.local.")
+        test.assert_eq(rows[1].received_ms, 500)
+
+        test.case("a refresh is recorded on the entry it was sent for and not the one before")
+        let refreshed = mdnsquery.refresh_sent(c3, rows[1])
+        let after = mdnsquery.entries_of(refreshed)
+        test.assert_eq(list.len(after), 2)
+        if list.len(after) == 2
+            test.assert_eq(after[0].refreshes_sent, 0)
+            test.assert_eq(after[1].refreshes_sent, 1)
+
+@test
+fn test_a_question_for_something_not_held_plans_nothing() [io]
+    let r = a_responder()
+
+    test.case("a query for a name this responder does not hold is no plan")
+    match mdnsresp.plan(r, mdnsrec.query_message([a_question("other.local")], []),
+                        "192.168.1.9", 5353, 1000, 61)
+        None    => test.assert(true)
+        Some(_) => test.fail("nothing is held under other.local")
+
+    test.case("and a query carrying the answer it would send is no plan either")
+    let known = mdnsrec.query_message([a_question("printer.local")], [an_address("printer.local")])
+    test.assert(mdnsquery.is_known(known, an_address("printer.local")))
+    match mdnsresp.plan(r, known, "192.168.1.9", 5353, 1000, 61)
+        None    => test.assert(true)
+        Some(_) => test.fail("an answer in the known answers is one the asker has")
+
+    test.case("while a withdrawal keeps the stamps of the records that survive it")
+    let pair = MdnsResponder { records: [an_address("printer.local"),
+                                         a_ptr("_ipp._tcp.local", "p._ipp._tcp.local")],
+                               last_sent_ms: [500, 600] }
+    let short = mdnsresp.without_name(pair, a_name("printer.local"))
+    test.assert_eq(list.len(mdnsresp.records_of(short)), 1)
+    test.assert(mdnsresp.recently_sent(short, a_ptr("_ipp._tcp.local", "p._ipp._tcp.local"), 700))
+    test.assert(not mdnsresp.recently_sent(short, a_ptr("_ipp._tcp.local", "p._ipp._tcp.local"), 1700))

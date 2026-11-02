@@ -5,6 +5,102 @@ All notable changes to mdns-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## Unreleased — 2026-10-13
+
+### Changed
+
+- **The oracle case that joins the multicast group is named for what
+  it does.**  `mdnsbrowse_tests.nv`'s
+  `test_the_multicast_group_cannot_be_joined_on_this_toolchain` is now
+  `test_a_socket_joins_the_multicast_group_on_this_toolchain`.  Its
+  assertions are unchanged; on this toolchain `mdnssock.open` takes the
+  224.0.0.251 membership and the case's live branch runs.
+
+## 0.1.0 — 2026-10-13
+
+The **implementation**.  Every body under `src/` lands, both oracle
+suites run green without sleeping, and the package is a working mDNS
+responder and querier.  Version 0.0.3 is the interface this release
+implements; no signature and no effect row changed except the one
+addition below.
+
+### Added
+
+- The bodies of all eight modules: `mdnsfault`'s eleven messages,
+  `mdnstime`'s arithmetic, `mdnsrec`'s reading of the class field and
+  goodbyes, `mdnssd`'s names and records, `mdnsclaim`'s
+  probe-announce-conflict-rename pump, `mdnsquery`'s cache and
+  known-answer suppression, `mdnsresp`'s plan-and-suppress responder,
+  and `mdnssock`'s socket, group and clock.
+- `mdnsrec.type_of` — the type a record carries as the enum rather than
+  as a number.  § 8.2's tiebreak compares class, then type, then rdata,
+  and a caller doing that comparison at the record level needs a wire
+  number that only the `data` variant can reach.  The interface published
+  `canonical_rdata` and `default_ttl` and had no way to ask for the type
+  itself, which is the gap this closes.
+- `tests/mdns_edge_tests.nv` — 37 tests over the four properties a
+  reader cannot get wrong (a pointer into the middle of a name and a
+  pointer chain that is refused, a name compared case-insensitively and
+  per label, the class field's top bit as two flags, and a TTL of zero
+  as "delete this"), and over the lines the two oracle suites leave,
+  including the socket surface through a socket the file builds itself.
+- A device probe at `tests/embedded_probe.nv`, already present as the
+  interface's claim, is now built and checked against the bodies: it
+  runs twenty-four assertions over `mdnstime` and compiles for
+  `--target=nrf52-qemu`.
+
+### Changed
+
+- `std.net` grew the four socket options this package was waiting for
+  (`>= 0.20.2`): `udp_join_group`, `udp_set_multicast_ttl`,
+  `udp_set_reuseport` and `udp_bind_on`.  `mdnssock.open` now joins
+  224.0.0.251 instead of answering `MdnsFaultNoMulticastMembership`, and
+  `join_group` is reachable and tested.  The header comment that said the
+  standard library exposed none of them is corrected.
+- `mdnsresp.split_response` builds each chunk's additionals through the
+  private `extras_for` helper rather than carrying a variable that is
+  emptied after the first push: the same behaviour, said once.
+- `novo.toml`: `version = "0.1.0"`, `stability = "experimental"`,
+  `novo = ">= 0.20.2"` (the version this release was verified against),
+  and the description without the interface tail.
+- README: the `NOT IMPLEMENTED` block and the implementation-status
+  table are gone, and the sentences the bodies made false are corrected —
+  the socket-option row landed, so "what is not included" now names what
+  is actually absent (the interface-address list, the received packet's
+  IP TTL, IPv6), and the device build command is the one that runs.
+- The oracle suites' comments are corrected where the implementation
+  made them false (the "RED ON PURPOSE" release stamps, and the socket
+  test's case titles).  No assertion was touched.
+- Seven lines under `src/` carry a `// cov: skip` marker, each with its
+  reason: four in `mdnssock` (the kernel always formats `ADDRESS:PORT`
+  for `udp_recv_from`, and an unopenable datagram socket needs an
+  exhausted descriptor table), one in `mdnsrec` and one in `mdnssd`
+  (every name dns-codec-nv can build renders to text it parses back, and
+  `MDNS_SERVICE_ENUM` is a constant this package wrote), and one in
+  `mdnsrec` (`is_probe` refuses an empty question list two lines above a
+  `list.first` that cannot then miss).
+
+### Known
+
+- **`MdnsDatagram.ip_ttl` is always `-1`.**  `udp_recv_from` does not
+  report the IP header's TTL, so the field the interface published is
+  filled with "unknown" and not with a number.  § 11's check is therefore
+  a caller's to make: `mdnsquery.accept_response` takes the TTL as an
+  argument, and `-1` means accept, because refusing every packet on a
+  platform that cannot report it is worse than not checking.
+- **`mdnssock.interface_addresses` answers `MdnsFaultTransport`.**  No
+  call in `std.net` lists an interface's addresses, and shelling out to
+  `ip -4 addr` would need `[io]` and a child process.  A caller reads the
+  address from the platform and passes it to `open`.
+- **One oracle test keeps a name its body no longer agrees with.**
+  `mdnsbrowse_tests.nv`'s
+  `test_the_multicast_group_cannot_be_joined_on_this_toolchain` asserts
+  what the socket surface does, and on this toolchain the group now
+  joins.  The comments inside the test say what the socket surface
+  does; the name is corrected in the next release (see above).
+- **`std.net` reports no IPv6 datagram socket**, so the `ff02::fb` group
+  is out of reach; the package is RFC 6762's IPv4 half.
+
 ## 0.0.3 — 2026-09-28
 
 The dependency ranges move to the dependencies' current releases.  A

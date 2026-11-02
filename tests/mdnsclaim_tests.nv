@@ -1,9 +1,6 @@
 // mdnsclaim_tests.nv — the timing rules, the two stolen class bits,
 // and the probe-announce-conflict-rename sequence.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented: mdns-nv.<module>.<fn>`.
-//
 // NOT ONE OF THESE TESTS SLEEPS.  Every state machine in this package
 // takes `now_ms` as an argument, so a complete claim — three probes
 // 250 milliseconds apart, a conflict, a rename, three more probes and
@@ -142,9 +139,7 @@ fn test_a_claim_says_when_and_never_sleeps() [io]
 @test
 fn test_the_whole_claim_surface_is_callable_from_outside() [io]
     // Every remaining function in the state machine, named the way a
-    // consumer would spell it.  The first `todo()` ends the run; what
-    // this checks before that is that the signatures are usable from
-    // outside the package at all.
+    // consumer would spell it, and called from outside the package.
     let c = mdnsclaim.claim(a_name("printer.local"),
                             [an_address_record("printer.local")], 1000, 100)
     let m = mdnsrec.response_message([an_address_record("printer.local")], [])

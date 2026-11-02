@@ -2,8 +2,6 @@
 // milliseconds, and the two bits the protocol steals from the class
 // field.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // `[]` THROUGHOUT AND `@tier(embedded)` ON ALL OF IT.  This module
 // names nothing from dns-codec-nv and nothing from the standard
 // library: it is integers in and integers out, which is what makes
@@ -129,7 +127,9 @@ pub const MDNS_MAX_CONFLICTS = 15
 // ```
 pub @tier(embedded)
 fn class_bits(class_code: Int) -> Int []
-    todo("mdns-nv.mdnstime.class_bits")
+    // The bit is masked off and the rest of the class is kept, so a
+    // record that arrived as `DnsClassOther(0x8001)` is class 1.
+    class_code & MDNS_CLASS_MASK
 
 // Whether a class field has the top bit set.
 //
@@ -140,12 +140,12 @@ fn class_bits(class_code: Int) -> Int []
 // leaving every other device on the link without the answer.
 pub @tier(embedded)
 fn has_class_bit(class_code: Int) -> Bool []
-    todo("mdns-nv.mdnstime.has_class_bit")
+    (class_code & MDNS_CLASS_BIT) != 0
 
 // A class field with the top bit set.
 pub @tier(embedded)
 fn with_class_bit(class_code: Int) -> Int []
-    todo("mdns-nv.mdnstime.with_class_bit")
+    class_code | MDNS_CLASS_BIT
 
 // When the `n`th probe should be sent, in milliseconds.
 //
@@ -154,7 +154,10 @@ fn with_class_bit(class_code: Int) -> Int []
 // `start + jitter`, and each one after is 250 milliseconds later.
 pub @tier(embedded)
 fn probe_at_ms(start_ms: Int, jitter_ms: Int, n: Int) -> Int []
-    todo("mdns-nv.mdnstime.probe_at_ms")
+    // Probe zero carries the caller's jitter; every one after it is
+    // `MDNS_PROBE_INTERVAL_MS` further on, so the three are 250 ms
+    // apart whatever the jitter was.
+    start_ms + jitter_ms + n * MDNS_PROBE_INTERVAL_MS
 
 // When the `n`th announcement should be sent, in milliseconds.
 //
@@ -163,7 +166,16 @@ fn probe_at_ms(start_ms: Int, jitter_ms: Int, n: Int) -> Int []
 // second apart, increasing" means in arithmetic.
 pub @tier(embedded)
 fn announce_at_ms(claimed_ms: Int, n: Int) -> Int []
-    todo("mdns-nv.mdnstime.announce_at_ms")
+    // The intervals double, so the second announcement is a second
+    // after the first and the third three seconds after that.  The
+    // delay is summed rather than shifted because a device has no
+    // shift in this module's tier and the counts are single digits.
+    var delay = 0
+    var step = MDNS_ANNOUNCE_INTERVAL_MS
+    for _i in 0..n
+        delay = delay + step
+        step = step * 2
+    claimed_ms + delay
 
 // How long to defer a response, in milliseconds.
 //
@@ -174,13 +186,19 @@ fn announce_at_ms(claimed_ms: Int, n: Int) -> Int []
 // conference network unusable.
 pub @tier(embedded)
 fn defer_ms(draw: Int) -> Int []
-    todo("mdns-nv.mdnstime.defer_ms")
+    // The caller's draw is clamped rather than trusted: a draw of a
+    // million is a caller with a different generator, and a deferral
+    // outside the window is a collision the window exists to prevent.
+    var draw_clamped = draw
+    if draw_clamped < 0
+        draw_clamped = 0
+    MDNS_DEFER_MIN_MS + draw_clamped % (MDNS_DEFER_MAX_MS - MDNS_DEFER_MIN_MS + 1)
 
 // Whether an answer multicast at `last_ms` is still suppressed at
 // `now_ms`.
 pub @tier(embedded)
 fn is_suppressed(last_ms: Int, now_ms: Int) -> Bool []
-    todo("mdns-nv.mdnstime.is_suppressed")
+    now_ms < last_ms + MDNS_DUPLICATE_WINDOW_MS
 
 // When a cached record should be re-queried, in milliseconds.
 //
@@ -192,12 +210,19 @@ fn is_suppressed(last_ms: Int, now_ms: Int) -> Bool []
 // plugged in.
 pub @tier(embedded)
 fn refresh_at_ms(received_ms: Int, ttl_seconds: Int, n: Int, jitter_percent: Int) -> Int []
-    todo("mdns-nv.mdnstime.refresh_at_ms")
+    // 80, 85, 90 and 95 per cent of the lifetime, plus up to
+    // `jitter_percent` per cent so that a hundred devices that cached
+    // the same answer do not refresh it in the same millisecond.
+    var jitter = jitter_percent
+    if jitter < 0
+        jitter = 0
+    let lifetime_ms = ttl_seconds * 1000
+    received_ms + lifetime_ms * (80 + 5 * n) / 100 + lifetime_ms * jitter / 100
 
 // When a cached record expires, in milliseconds.
 pub @tier(embedded)
 fn expires_at_ms(received_ms: Int, ttl_seconds: Int) -> Int []
-    todo("mdns-nv.mdnstime.expires_at_ms")
+    received_ms + ttl_seconds * 1000
 
 // Whether a cached record's remaining lifetime is more than half of
 // what it started with.
@@ -211,7 +236,9 @@ fn expires_at_ms(received_ms: Int, ttl_seconds: Int) -> Int []
 // slowly starves its own cache.
 pub @tier(embedded)
 fn may_suppress(received_ms: Int, ttl_seconds: Int, now_ms: Int) -> Bool []
-    todo("mdns-nv.mdnstime.may_suppress")
+    // More than half, and the comparison is in milliseconds: a TTL is
+    // seconds and half of 1 second is not representable in them.
+    now_ms < received_ms + ttl_seconds * 1000 / 2
 
 // The remaining lifetime of a cached record, in seconds.
 //
@@ -220,7 +247,14 @@ fn may_suppress(received_ms: Int, ttl_seconds: Int, now_ms: Int) -> Bool []
 // two to decide whether its own answer is worth sending.
 pub @tier(embedded)
 fn remaining_ttl(received_ms: Int, ttl_seconds: Int, now_ms: Int) -> Int []
-    todo("mdns-nv.mdnstime.remaining_ttl")
+    // Rounded UP, so an entry with any lifetime left answers at least
+    // one second.  Zero is not "nearly expired" in this protocol — it
+    // is a goodbye, which tells the receiver to drop the record.
+    let left = expires_at_ms(received_ms, ttl_seconds) - now_ms
+    if left <= 0
+        0
+    else
+        (left + 999) / 1000
 
 // The interval after a continuous query, in milliseconds.
 //
@@ -228,7 +262,10 @@ fn remaining_ttl(received_ms: Int, ttl_seconds: Int, now_ms: Int) -> Int []
 // second is a querier that is indistinguishable from a fault.
 pub @tier(embedded)
 fn next_query_ms(previous_ms: Int) -> Int []
-    todo("mdns-nv.mdnstime.next_query_ms")
+    if previous_ms >= MDNS_QUERY_MAX_MS
+        MDNS_QUERY_MAX_MS
+    else
+        previous_ms * 2
 
 // How long to wait after too many conflicts, in milliseconds.
 //
@@ -237,7 +274,10 @@ fn next_query_ms(previous_ms: Int) -> Int []
 // fifteen times a second makes it worse for everybody.
 pub @tier(embedded)
 fn conflict_backoff_ms(conflicts: Int) -> Int []
-    todo("mdns-nv.mdnstime.conflict_backoff_ms")
+    if conflicts > MDNS_MAX_CONFLICTS
+        5000
+    else
+        0
 
 // The default lifetime for a record of this type code, in seconds.
 //
@@ -247,4 +287,9 @@ fn conflict_backoff_ms(conflicts: Int) -> Int []
 // device.
 pub @tier(embedded)
 fn default_ttl_for(type_code: Int) -> Int []
-    todo("mdns-nv.mdnstime.default_ttl_for")
+    // A, AAAA and SRV are the records whose answer stops being true
+    // when the machine moves; everything else gets the long lifetime.
+    if type_code == 1 or type_code == 28 or type_code == 33
+        MDNS_TTL_HOST
+    else
+        MDNS_TTL_OTHER

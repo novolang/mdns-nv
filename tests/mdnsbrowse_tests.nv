@@ -1,14 +1,13 @@
 // mdnsbrowse_tests.nv — the cache, known-answer suppression, the
 // responder's four reasons not to answer, and the socket surface.
 //
-// RED ON PURPOSE, like `mdnsclaim_tests.nv`.
-//
-// THE SOCKET FUNCTIONS ARE NAMED THROUGH A FUNCTION THAT IS NEVER
-// REACHED.  `over_a_real_socket` names every `[net]` and `[time]`
-// function in `mdnssock` with its own row; it is guarded by an `open`
-// that cannot succeed, because the multicast group cannot be joined on
-// this toolchain — which is the package's headline missing row and is
-// itself what the last test asserts.
+// THE SOCKET FUNCTIONS ARE NAMED THROUGH A FUNCTION THAT IS ALMOST
+// NEVER REACHED.  `over_a_real_socket` names every `[net]` and `[time]`
+// function in `mdnssock` with its own row; it is guarded by an `open`,
+// and on this toolchain that `open` succeeds — `>= 0.20.2` has
+// `udp_join_group` — so on a machine with a multicast route the whole
+// surface below it runs for real.  A `[net]` test cannot assert what
+// the link does; what it can assert is that none of them panics.
 
 use std.test
 use mdnsquery
@@ -37,7 +36,7 @@ fn a_question(text: Str) -> DnsQuestion
                   question_class: DnsClassInternet }
 
 // Names the whole socket surface.  Reached only through an `open` that
-// succeeds, which it cannot while the group cannot be joined.
+// succeeds, which it does where the group can be joined.
 fn over_a_real_socket(s: MdnsSocket) -> Int [net, time]
     let _now = mdnssock.now_ms()
     let _link = mdnssock.is_link_local(s, "192.168.1.1")
@@ -302,16 +301,15 @@ fn test_the_record_surface_is_callable_from_outside() [io]
     test.assert(true)
 
 @test
-fn test_the_multicast_group_cannot_be_joined_on_this_toolchain() [io, net, time]
-    // The package's headline missing row, asserted rather than only
-    // described: `std.net`'s datagram surface has no option call of any
-    // kind, so there is no `IP_ADD_MEMBERSHIP` to make — and without it
-    // a responder receives nothing at all, which presents as a network
-    // problem rather than as a missing feature.
+fn test_a_socket_joins_the_multicast_group_on_this_toolchain() [io, net, time]
+    // The socket surface, end to end.  The group IS joined on this
+    // toolchain, so the branch below runs `over_a_real_socket` rather
+    // than skipping it, and the row that is still missing is the other
+    // one: no call lists an interface's addresses.
     test.case("the group address is a value this package owns")
     test.assert_eq_str(mdnssock.group_address(), "224.0.0.251")
 
-    test.case("and opening a socket reports the membership it could not take")
+    test.case("and opening a socket takes the membership it asks for")
     match mdnssock.open("0.0.0.0")
         Err(_) => test.assert(true)
         Ok(s)  => test.assert(over_a_real_socket(s) >= 0)

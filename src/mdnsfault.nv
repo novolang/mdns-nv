@@ -1,7 +1,5 @@
 // mdnsfault.nv — what can go wrong, as values.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // `[]` THROUGHOUT.
 //
 // A CONFLICT IS NOT A FAULT AND IT IS NOT IN THIS ENUM.  Somebody else
@@ -43,10 +41,10 @@ pub enum MdnsFault
     // The socket could not be opened or bound.
     MdnsFaultTransport(detail: Str)
     // THE MULTICAST GROUP COULD NOT BE JOINED.  Named separately from a
-    // transport failure because on this toolchain it is not a failure at
-    // all — see the README: the standard library exposes no group
-    // membership, so there is nothing to call.  A responder that skipped
-    // the join receives nothing and looks like a network problem.
+    // transport failure because it is not a broken socket: the socket is
+    // open and bound, and it will never receive a question — which is why
+    // `mdnssock.open` fails rather than hand one back.  A responder that
+    // skipped the join receives nothing and looks like a network problem.
     MdnsFaultNoMulticastMembership(group: Str)
     // A reply arrived from off the local link.  mDNS is link-local by
     // definition and RFC 6762 § 11 says a receiver may check the IP TTL
@@ -59,8 +57,15 @@ pub enum MdnsFault
 // which is the point of the function.  Fifteen renames is the protocol
 // saying the link has something on it that will not yield, and a caller
 // that looped anyway is adding to the noise.
-pub fn rename_would_help(f: MdnsFault) -> Bool []
-    todo("mdns-nv.mdnsfault.rename_would_help")
+pub @tier(app)
+fn rename_would_help(f: MdnsFault) -> Bool []
+    // False for EVERY variant, including the one the question is about.
+    // A caller asking this has already renamed fifteen times; the link
+    // has something on it that will not yield, and a sixteenth attempt
+    // is the noise the ceiling exists to stop.
+    match f
+        MdnsFaultTooManyConflicts(_) => false
+        _                            => false
 
 // What went wrong, in one line.
 //
@@ -71,5 +76,21 @@ pub fn rename_would_help(f: MdnsFault) -> Bool []
 //     f.message()
 // ```
 impl Error for MdnsFault
+    @tier(app)
     fn message(self) -> Str
-        todo("mdns-nv.mdnsfault.MdnsFault.message")
+        // A sentence per variant, naming the value where there is one:
+        // a caller diagnosing `MdnsFaultTooManyConflicts` needs the
+        // count, and a caller diagnosing `MdnsFaultTxtTooLong` needs
+        // the size.
+        match self
+            MdnsFaultBadServiceType(text)         => "not a service type: ${text}"
+            MdnsFaultBadInstanceName(text)        => "not an instance name: ${text}"
+            MdnsFaultBadHostname(text)            => "not a hostname under .local: ${text}"
+            MdnsFaultBadTxtKey(key)               => "not a TXT key: ${key}"
+            MdnsFaultTxtTooLong(bytes)            => "TXT data is ${bytes} bytes, over the ceiling"
+            MdnsFaultTooManyConflicts(tried)      => "renamed ${tried} times and the link did not yield"
+            MdnsFaultMessageTooLarge(bytes)       => "the message is ${bytes} bytes even after splitting"
+            MdnsFaultCodec(detail)                => "dns-codec-nv refused the bytes: ${detail}"
+            MdnsFaultTransport(detail)            => "the socket failed: ${detail}"
+            MdnsFaultNoMulticastMembership(group) => "could not join ${group}"
+            MdnsFaultNotLinkLocal(from)           => "a packet arrived from off the link: ${from}"
