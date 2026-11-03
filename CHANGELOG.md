@@ -5,7 +5,7 @@ All notable changes to mdns-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
-## Unreleased — 2026-10-13
+## 0.1.0 — 2026-11-03
 
 ### Changed
 
@@ -15,6 +15,8 @@ with the pre-1.0 rule that a breaking change bumps the MINOR number.
   `test_a_socket_joins_the_multicast_group_on_this_toolchain`.  Its
   assertions are unchanged; on this toolchain `mdnssock.open` takes the
   224.0.0.251 membership and the case's live branch runs.
+
+This release requires novo 0.23.0 or later.
 
 ## 0.1.0 — 2026-10-13
 
@@ -100,6 +102,10 @@ addition below.
   does; the name is corrected in the next release (see above).
 - **`std.net` reports no IPv6 datagram socket**, so the `ff02::fb` group
   is out of reach; the package is RFC 6762's IPv4 half.
+
+## 0.0.4 — 2026-10-25
+
+A file that names a sibling module's type, function or constant now has the `use` line for that module (E2033, E2003).  No signature and no behaviour changed.
 
 ## 0.0.3 — 2026-09-28
 
